@@ -1,0 +1,393 @@
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from datetime import timedelta
+from pathlib import Path
+from uuid import uuid4
+
+from challenge_lab.actions import apply_pending
+from challenge_lab.contracts import Role
+from challenge_lab.control import Command, ControlError
+from challenge_lab.read_model import page, snapshot
+from challenge_lab.scheduler import Scheduler
+from challenge_lab.store import Store, digest, json_text
+from challenge_lab.synthetic_worker import SOURCE_FORMAT
+
+
+def initialize(store: Store) -> str:
+    store.create_campaign(
+        "toy",
+        spec_hash=digest("spec"),
+        evaluation_hash=digest("evaluation"),
+        deadline=store.clock.now() + timedelta(days=1),
+        families=("parameters", "other"),
+        synthetic=True,
+        baseline=json_text({"format": SOURCE_FORMAT, "score": 0}).encode(),
+    )
+    return store.campaign("toy")["incumbent"]
+
+
+class ControllerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = self.enterContext(tempfile.TemporaryDirectory())
+        self.root = Path(temp) / "state"
+        self.store = Store(self.root)
+        self.addCleanup(self.close_store)
+        self.baseline = initialize(self.store)
+        self.scheduler = Scheduler(self.store)
+
+    def close_store(self) -> None:
+        if self.scheduler.running is not None:
+            self.scheduler.stopping = True
+            self.wait_until(lambda: self.scheduler.running is None)
+        self.store.close()
+
+    def reopen(self) -> None:
+        self.store.close()
+        self.store = Store(self.root)
+        self.scheduler = Scheduler(self.store)
+
+    def command(self, action, payload, *, revision=None, request_id=None) -> Command:
+        values = {
+            "version": 1,
+            "request_id": request_id or uuid4().hex,
+            "campaign_id": "toy",
+            "expected_revision": (
+                self.store.campaign("toy")["revision"] if revision is None else revision
+            ),
+            "action": action,
+            "payload": payload,
+        }
+        return Command.from_mapping(values)
+
+    def receive(self, command, actor="operator:fixture"):
+        return self.store.submit(command, actor, self.store.clock.now() + timedelta(seconds=5))
+
+    def apply(self, action, payload, *, state="applied", reason=None):
+        command = self.command(action, payload)
+        self.assertEqual(self.receive(command)["state"], "accepted")
+        apply_pending(self.store)
+        result = self.store.receipt("toy", command.request_id)
+        self.assertEqual((result["state"], result["reason"]), (state, reason), result)
+        return result.get("result")
+
+    def enqueue(self, name, *, family="parameters", parent=None, **configuration) -> str:
+        result = self.apply(
+            "enqueue_experiment",
+            {
+                "parent_hash": parent or self.baseline,
+                "family_id": family,
+                "hypothesis": name,
+                "configuration": configuration,
+            },
+        )
+        return result["job_id"]
+
+    def job(self, job_id):
+        return self.store.row("SELECT * FROM jobs WHERE id = ?", job_id)
+
+    def approve(self, job_id, action="approve"):
+        approval = self.store.row("SELECT hash FROM approvals WHERE id = ?", job_id)
+        return self.apply(action, {"proposal_id": job_id, "proposal_hash": approval["hash"]})
+
+    def wait_until(self, predicate, *, tick=True, seconds=4):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            if tick:
+                self.scheduler.tick()
+            time.sleep(0.02)
+        self.fail("controller did not reach expected state")
+
+    def test_receipt_replay_precedes_revision_and_concurrent_acceptance_rechecks_state(self):
+        first = self.command("set_mode", {"mode": "manual"})
+        second = self.command("set_mode", {"mode": "supervised"})
+        original = self.receive(first)
+        self.assertEqual(self.receive(second)["state"], "accepted")
+        apply_pending(self.store)
+        self.assertEqual(self.receive(first), original)
+        self.assertEqual(self.store.receipt("toy", first.request_id)["state"], "applied")
+        stale = self.store.receipt("toy", second.request_id)
+        self.assertEqual(
+            (stale["state"], stale["reason"], stale["revision"]), ("rejected", "stale_revision", 1)
+        )
+        self.assertEqual(
+            self.receive(self.command("drain", {}, revision=0))["reason"], "stale_revision"
+        )
+        different = self.command("set_mode", {"mode": "paused"}, request_id=first.request_id)
+        with self.assertRaisesRegex(ControlError, "already bound"):
+            self.receive(different)
+        with self.assertRaisesRegex(ControlError, "already bound"):
+            self.receive(first, "operator:different")
+        self.reopen()
+        self.assertEqual(self.receive(first), original)
+
+    def test_supervisor_excludes_a_writer_in_another_process(self):
+        probe = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys; from pathlib import Path; from challenge_lab.store import Store; "
+                "Store(Path(sys.argv[1])).close()",
+                str(self.root),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        self.assertNotEqual(probe.returncode, 0)
+        self.assertIn("another supervisor owns this state", probe.stderr)
+        self.assertEqual(self.store.row("PRAGMA journal_mode")[0], "wal")
+        self.assertEqual(self.store.row("PRAGMA synchronous")[0], 2)
+        self.assertEqual(self.store.row("PRAGMA foreign_keys")[0], 1)
+
+    def test_manual_approval_binds_exact_work_and_is_consumed_once(self):
+        wanted = self.enqueue("approved", parameters={"score": 7})
+        other = self.enqueue("unapproved", parameters={"score": 99})
+        self.apply("set_mode", {"mode": "manual"})
+        self.scheduler.tick()
+        self.assertIsNone(self.scheduler.active_job())
+        self.apply(
+            "approve",
+            {"proposal_id": wanted, "proposal_hash": digest("wrong")},
+            state="rejected",
+            reason="proposal_conflict",
+        )
+        self.approve(wanted)
+        self.wait_until(lambda: self.job(wanted)["state"] == "completed")
+        self.assertEqual(self.job(other)["state"], "queued")
+        approval = self.store.row("SELECT * FROM approvals WHERE id = ?", wanted)
+        self.assertEqual(approval["state"], "consumed")
+        self.apply(
+            "approve",
+            {"proposal_id": wanted, "proposal_hash": approval["hash"]},
+            state="rejected",
+            reason="proposal_closed",
+        )
+        self.assertEqual(self.store.row("SELECT count(*) FROM attempts")[0], 1)
+
+    def test_pause_finishes_active_job_and_leaves_queue_until_explicit_resume(self):
+        first = self.enqueue("run first", priority=90, parameters={"delay_ms": 180, "score": 5})
+        second = self.enqueue("run second", priority=20, parameters={"score": 9})
+        self.apply("set_mode", {"mode": "autonomous"})
+        self.scheduler.tick()
+        self.assertEqual(self.scheduler.active_job()["id"], first)
+        self.apply("set_mode", {"mode": "paused"})
+        self.wait_until(lambda: self.job(first)["state"] == "completed")
+        for _ in range(3):
+            self.scheduler.tick()
+        self.assertEqual(self.job(second)["state"], "queued")
+        self.apply("set_mode", {"mode": "autonomous"})
+        self.wait_until(lambda: self.job(second)["state"] == "completed")
+
+    def test_timeout_removes_worker_and_retry_is_a_new_linked_attempt(self):
+        original = self.enqueue("slow trial", timeout_seconds=1, parameters={"delay_ms": 4500})
+        self.apply("set_mode", {"mode": "autonomous"})
+        self.scheduler.tick()
+        pid = self.scheduler.running.process.pid
+        self.wait_until(lambda: self.job(original)["state"] == "timed_out")
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+        self.assertIsNone(self.job(original)["lease_expiry"])
+        retry = self.apply("retry", {"job_id": original})["job_id"]
+        self.assertNotEqual(retry, original)
+        self.assertEqual(self.job(retry)["parent_job_id"], original)
+        self.apply("cancel", {"job_id": retry})
+        self.assertEqual(self.job(retry)["state"], "cancelled")
+
+    def crash_supervisor(self, code, exit_code):
+        self.store.close()
+        try:
+            process = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "import os, sys, time\n"
+                    "from pathlib import Path\n"
+                    "from challenge_lab.store import Store\n"
+                    "from challenge_lab.scheduler import Scheduler\n"
+                    "store = Store(Path(sys.argv[1]))\n"
+                    "scheduler = Scheduler(store)\n" + code,
+                    str(self.root),
+                ],
+                capture_output=True,
+                timeout=5,
+                text=True,
+                check=False,
+            )
+        finally:
+            self.store = Store(self.root)
+            self.scheduler = Scheduler(self.store)
+        self.assertEqual(process.returncode, exit_code, process.stderr)
+
+    def test_restart_after_claim_recovers_same_attempt_before_launch(self):
+        job_id = self.enqueue("recover claim", parameters={"score": 11})
+        self.apply("set_mode", {"mode": "autonomous"})
+        self.crash_supervisor("assert scheduler._claim() is not None\nos._exit(71)", 71)
+        attempt = self.store.row("SELECT * FROM attempts WHERE job_id = ?", job_id)
+        self.assertEqual(self.job(job_id)["state"], "running")
+        self.wait_until(lambda: self.job(job_id)["state"] == "completed")
+        self.assertEqual(self.store.row("SELECT id FROM attempts")[0], attempt["id"])
+        self.assertEqual(self.store.row("SELECT count(*) FROM attempts")[0], 1)
+
+    def test_restart_does_not_duplicate_a_live_orphan(self):
+        job_id = self.enqueue("recover orphan", parameters={"delay_ms": 400, "score": 13})
+        self.apply("set_mode", {"mode": "autonomous"})
+        self.crash_supervisor(
+            "scheduler.tick()\nassert scheduler.running is not None\nos._exit(72)", 72
+        )
+        self.assertEqual(self.job(job_id)["state"], "running")
+        self.wait_until(lambda: self.job(job_id)["state"] == "completed")
+        self.assertEqual(self.store.row("SELECT count(*) FROM attempts")[0], 1)
+        self.assertEqual(
+            snapshot(self.store, self.scheduler, "toy")["score_provenance"]["raw_score"], 13
+        )
+
+    def test_restart_after_artifact_persistence_and_atomic_promotion(self):
+        job_id = self.enqueue("recover artifact", parameters={"score": 11})
+        self.apply("set_mode", {"mode": "autonomous"})
+        self.crash_supervisor(
+            "scheduler._complete = lambda *_: os._exit(73)\n"
+            "while True:\n"
+            "    scheduler.tick()\n"
+            "    time.sleep(0.02)\n",
+            73,
+        )
+        attempt = self.store.row("SELECT * FROM attempts WHERE job_id = ?", job_id)
+        blobs = set(self.store.artifacts.root.iterdir()) - {
+            self.store.artifacts.root / self.baseline
+        }
+        self.assertEqual(len(blobs), 1)
+        output_hash = blobs.pop().name
+        self.assertEqual(self.store.campaign("toy")["incumbent"], self.baseline)
+        self.assertIsNone(self.store.row("SELECT hash FROM artifacts WHERE hash = ?", output_hash))
+        self.crash_supervisor(
+            "original_event = store.event\n"
+            "def crash_on_promotion(campaign_id, action, **kwargs):\n"
+            "    if action == 'candidate_promoted':\n"
+            "        os._exit(74)\n"
+            "    original_event(campaign_id, action, **kwargs)\n"
+            "store.event = crash_on_promotion\n"
+            "scheduler.tick()\n",
+            74,
+        )
+        self.assertEqual(self.store.campaign("toy")["incumbent"], self.baseline)
+        self.assertEqual(self.job(job_id)["state"], "running")
+        self.assertEqual(self.store.row("SELECT count(*) FROM trials")[0], 0)
+        self.scheduler.tick()
+        self.assertEqual(self.store.campaign("toy")["incumbent"], output_hash)
+        self.assertEqual(self.store.row("SELECT id FROM attempts")[0], attempt["id"])
+        self.assertEqual(self.store.row("SELECT count(*) FROM attempts")[0], 1)
+        self.assertEqual(self.store.row("SELECT count(*) FROM trials")[0], 1)
+        self.assertEqual(
+            self.store.row("SELECT count(*) FROM events WHERE action = 'candidate_promoted'")[0],
+            1,
+        )
+
+    def test_stale_parent_keeps_original_decision_and_requeues_comparison(self):
+        first = self.enqueue("first winner", priority=90, parameters={"score": 5})
+        second = self.enqueue("stale comparison", parameters={"score": 9})
+        self.apply("set_mode", {"mode": "autonomous"})
+        self.wait_until(lambda: self.job(second)["state"] == "completed")
+        self.assertEqual(self.job(first)["reason"], "promoted")
+        self.assertEqual(self.job(second)["reason"], "stale_parent")
+        comparison = self.store.row("SELECT * FROM jobs WHERE parent_job_id = ?", second)
+        self.assertEqual(comparison["kind"], "compare")
+        self.assertEqual(
+            snapshot(self.store, self.scheduler, "toy")["score_provenance"]["raw_score"], 5
+        )
+        self.wait_until(lambda: self.job(comparison["id"])["state"] == "completed")
+        self.assertEqual(self.job(comparison["id"])["reason"], "promoted")
+        self.assertEqual(
+            snapshot(self.store, self.scheduler, "toy")["score_provenance"]["raw_score"], 9
+        )
+
+    def test_benchmark_only_keeps_provider_and_unapproved_local_jobs_queued(self):
+        provider = self.enqueue("provider", priority=100, work="provider")
+        local = self.enqueue("local", priority=30)
+        unapproved = self.enqueue("unapproved")
+        self.approve(provider)
+        self.approve(local)
+        self.apply("set_mode", {"mode": "benchmark_only"})
+        self.wait_until(lambda: self.job(local)["state"] == "completed")
+        self.scheduler.tick()
+        self.assertEqual(self.job(provider)["state"], "queued")
+        self.assertEqual(self.job(unapproved)["state"], "queued")
+        self.assertEqual(self.scheduler.usage("toy")["calls"], 0)
+
+    def test_cooldown_does_not_change_mode_or_block_local_work(self):
+        provider = self.enqueue("provider", priority=100, work="provider")
+        local = self.enqueue("local", priority=30)
+        self.store.record_provider_observation(
+            "toy",
+            "cooldown",
+            source="fixture",
+            observed_at=self.store.clock.now(),
+        )
+        self.apply("set_mode", {"mode": "autonomous"})
+        self.wait_until(lambda: self.job(local)["state"] == "completed")
+        current = snapshot(self.store, self.scheduler, "toy")
+        self.assertEqual(current["mode"], "autonomous")
+        self.assertEqual(current["blocking_reason"], "provider_reset_unknown")
+        self.assertIsNone(current["provider_observation"]["reset_at"])
+        self.assertEqual(self.job(provider)["state"], "queued")
+        self.store.replace_discovered_models("toy", Role.REVIEWER, ("synthetic-model",))
+        self.apply("set_model", {"role": "reviewer", "model_id": "synthetic-model"})
+        self.assertEqual(self.store.config("toy")[1], {"reviewer": "synthetic-model"})
+
+    def test_controls_preserve_history_and_do_not_launch_analysis(self):
+        job_id = self.enqueue("operator controls", parameters={"score": 4})
+        self.apply("disable_family", {"family_id": "parameters"})
+        self.apply("set_mode", {"mode": "autonomous"})
+        self.scheduler.tick()
+        self.assertEqual(
+            snapshot(self.store, self.scheduler, "toy")["blocking_reason"], "family_disabled"
+        )
+        self.apply("enable_family", {"family_id": "parameters"})
+        self.wait_until(lambda: self.job(job_id)["state"] == "completed")
+        winner = self.store.campaign("toy")["incumbent"]
+        self.apply("pin", {"candidate_hash": winner})
+        note = self.apply("add_note", {"text": "compare results", "experiment_ids": [job_id]})
+        self.apply("set_note_status", {"note_id": note["note_id"], "status": "confirmed"})
+        records = page(self.store, "toy", "notes", 0, 10)
+        self.assertEqual(records["items"][0]["experiment_ids"], [job_id])
+        self.apply("suggest_analysis", {"target": job_id, "question": "Investigate the result"})
+        self.assertEqual(self.store.row("SELECT count(*) FROM inbox")[0], 1)
+        self.assertEqual(self.store.row("SELECT count(*) FROM jobs")[0], 1)
+        review = self.apply("request_review", {"target": job_id, "question": "Review result"})
+        self.assertEqual(self.job(review["job_id"])["role"], "reviewer")
+        self.approve(review["job_id"], action="reject")
+        self.apply(
+            "set_model",
+            {"role": "reviewer", "model_id": "missing"},
+            state="rejected",
+            reason="model_unavailable",
+        )
+        self.apply("update_limits", {"max_trials": 12})
+        self.assertEqual(self.store.config("toy")[0]["max_trials"], 12)
+        instruction = self.apply("instruct", {"priority": "directive", "text": "Review notes"})
+        self.apply("revoke", instruction)
+        self.apply("drain", {})
+        self.assertTrue(self.store.campaign("toy")["draining"])
+        self.apply(
+            "restore_candidate",
+            {"candidate_hash": self.baseline, "reason": "verify rollback", "confirmation": True},
+        )
+        self.assertEqual(self.store.campaign("toy")["incumbent"], self.baseline)
+        self.assertEqual(self.store.row("SELECT count(*) FROM candidates")[0], 2)
+        export = self.apply("export_best", {"candidate_hash": winner})
+        self.assertEqual(export["source_hash"], winner)
+
+    def test_confirmed_immediate_instruction_cancels_the_active_worker(self):
+        job_id = self.enqueue("running", parameters={"delay_ms": 3000})
+        self.apply("set_mode", {"mode": "autonomous"})
+        self.scheduler.tick()
+        self.apply("instruct", {"priority": "immediate", "confirmation": True, "text": "Replan"})
+        self.wait_until(lambda: self.job(job_id)["state"] == "cancelled")
+        self.assertEqual(self.store.campaign("toy")["mode"], "paused")
+        self.assertEqual(self.store.campaign("toy")["incumbent"], self.baseline)

@@ -1,0 +1,273 @@
+import asyncio
+import errno
+import json
+import os
+import socket
+import sys
+import tempfile
+import unittest
+from datetime import timedelta
+from pathlib import Path
+from uuid import uuid4
+
+from test_controller import initialize
+
+from challenge_lab._wire import MAX_MESSAGE_BYTES, ContractError, dump_json
+from challenge_lab.control import ControlError, utc_text
+from challenge_lab.ipc import Endpoint
+from challenge_lab.store import Store
+
+
+class ControllerSocketTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        temporary = self.enterContext(tempfile.TemporaryDirectory(prefix="cl-"))
+        self.home = Path(temporary)
+        self.socket = self.home / "service.sock"
+        self.store = self.enterContext(Store(self.home / "state"))
+        self.baseline = initialize(self.store)
+        self.endpoint = Endpoint(self.store, self.socket)
+        self.stop = asyncio.Event()
+        self.named_socket = True
+        with socket.socket(socket.AF_UNIX) as probe:
+            try:
+                probe.bind(str(self.home / "probe.sock"))
+            except OSError as error:
+                if error.errno not in {errno.EACCES, errno.EPERM}:
+                    raise
+                self.named_socket = False
+        service = self.endpoint.serve(self.stop) if self.named_socket else self.drive_scheduler()
+        self.server = asyncio.create_task(service)
+        self.addAsyncCleanup(self.stop_server)
+        if self.named_socket:
+            async with asyncio.timeout(3):
+                while not self.socket.exists():
+                    if self.server.done():
+                        self.server.result()
+                    await asyncio.sleep(0.01)
+            self.assertEqual(self.socket.stat().st_mode & 0o777, 0o600)
+
+    async def drive_scheduler(self):
+        # Restricted hosts can still exercise peer credentials and real socket framing.
+        while not self.stop.is_set():
+            self.endpoint.scheduler.tick()
+            await asyncio.sleep(0.03)
+
+    async def stop_server(self):
+        self.stop.set()
+        await asyncio.wait_for(self.server, 3)
+
+    async def connect(self):
+        if self.named_socket:
+            return await asyncio.open_unix_connection(self.socket)
+        client, server = socket.socketpair()
+        reader, writer = await asyncio.open_unix_connection(sock=server)
+        task = asyncio.create_task(self.endpoint._client(reader, writer))
+        self.addAsyncCleanup(self.close_connection, writer, task)
+        return await asyncio.open_unix_connection(sock=client)
+
+    async def close_connection(self, writer, task):
+        writer.close()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    async def exchange(self, **body):
+        reader, writer = await self.connect()
+        request_id = uuid4().hex
+        writer.write(
+            dump_json(
+                {
+                    "version": 1,
+                    "request_id": request_id,
+                    "deadline": utc_text(self.store.clock.now() + timedelta(seconds=5)),
+                    **body,
+                }
+            )
+            + b"\n"
+        )
+        try:
+            async with asyncio.timeout(3):
+                response = json.loads(await reader.readline())
+            self.assertEqual(response["request_id"], request_id)
+            if "error" in response:
+                error = response["error"]
+                raise ControlError(error["code"], error["message"])
+            return response["result"]
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async def call(self, operation, **body):
+        if operation not in {"health", "readiness"}:
+            body.setdefault("campaign_id", "toy")
+        return await self.exchange(operation=operation, **body)
+
+    async def command(self, action, payload):
+        current = await self.call("snapshot")
+        accepted = await self.exchange(
+            campaign_id="toy",
+            expected_revision=current["revision"],
+            action=action,
+            payload=payload,
+        )
+        self.assertEqual(accepted["state"], "accepted")
+        async with asyncio.timeout(3):
+            while True:
+                result = await self.call("receipt", command_id=accepted["request_id"])
+                if result["state"] != "accepted":
+                    self.assertEqual(result["state"], "applied", result)
+                    return result
+                await asyncio.sleep(0.02)
+
+    def test_derives_actor_from_peer_and_rejects_forged_credentials(self):
+        message = {
+            "version": 1,
+            "request_id": uuid4().hex,
+            "deadline": utc_text(self.store.clock.now() + timedelta(seconds=5)),
+            "campaign_id": "toy",
+            "expected_revision": 0,
+            "action": "set_mode",
+            "payload": {"mode": "paused"},
+        }
+        dashboard_uid = os.geteuid() + 1
+        endpoint = Endpoint(
+            self.store, self.socket, dashboard_uid=dashboard_uid, socket_gid=os.getegid()
+        )
+        for uid, fields in [
+            (dashboard_uid + 1, {}),
+            (os.geteuid(), {"actor": "invented-owner"}),
+        ]:
+            with self.assertRaises(ControlError):
+                endpoint.dispatch({**message, **fields}, uid)
+        with self.assertRaises(ContractError):
+            endpoint.dispatch(message, dashboard_uid)
+        with self.assertRaises(ContractError):
+            endpoint.dispatch({**message, "actor": "owner", "role": "analyst"}, dashboard_uid)
+        endpoint.dispatch({**message, "actor": "authenticated-owner"}, dashboard_uid)
+        row = self.store.row(
+            "SELECT actor FROM commands WHERE request_id = ?", message["request_id"]
+        )
+        self.assertEqual(row["actor"], "dashboard:authenticated-owner")
+
+    async def test_disconnect_and_slow_reader_do_not_delay_dispatch_or_replay(self):
+        _, slow_writer = await self.connect()
+        slow_writer.write(b'{"version":')
+        try:
+            revision = (await self.call("snapshot"))["revision"]
+            command_id = uuid4().hex
+            _, writer = await self.connect()
+            writer.write(
+                dump_json(
+                    {
+                        "version": 1,
+                        "request_id": command_id,
+                        "deadline": utc_text(self.store.clock.now() + timedelta(seconds=5)),
+                        "campaign_id": "toy",
+                        "expected_revision": revision,
+                        "action": "enqueue_experiment",
+                        "payload": {
+                            "parent_hash": self.baseline,
+                            "family_id": "parameters",
+                            "hypothesis": "advance while disconnected",
+                            "configuration": {"parameters": {"score": 17}},
+                        },
+                    }
+                )
+                + b"\n"
+            )
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+            async with asyncio.timeout(3):
+                while True:
+                    try:
+                        receipt = await self.call("receipt", command_id=command_id)
+                    except ControlError as error:
+                        self.assertEqual(error.code, "not_found")
+                    else:
+                        if receipt["state"] == "applied":
+                            break
+                    await asyncio.sleep(0.02)
+            await self.command("set_mode", {"mode": "autonomous"})
+            async with asyncio.timeout(3):
+                while (await self.call("snapshot"))["score_provenance"]["raw_score"] != 17:
+                    await asyncio.sleep(0.02)
+            sequence = 0
+            seen = []
+            while True:
+                events = await self.call("events", after=sequence, limit=2)
+                seen.extend(event["sequence"] for event in events["items"])
+                sequence = events["next_cursor"]
+                if not events["has_more"]:
+                    break
+            self.assertEqual(seen, sorted(set(seen)))
+            self.assertGreater(len(seen), 4)
+            self.assertEqual((await self.call("events", after=sequence))["items"], [])
+        finally:
+            slow_writer.close()
+            await slow_writer.wait_closed()
+
+    async def test_bounded_frames_reject_oversize_unknown_fields_and_versions(self):
+        reader, writer = await self.connect()
+        writer.write(b" " * (MAX_MESSAGE_BYTES + 1) + b"\n")
+        await writer.drain()
+        async with asyncio.timeout(2):
+            line = await reader.readline()
+        writer.close()
+        await writer.wait_closed()
+        self.assertEqual(json.loads(line)["error"]["code"], "invalid_request")
+        with self.assertRaisesRegex(ControlError, "unknown fields"):
+            await self.call("snapshot", role="analyst")
+        with self.assertRaisesRegex(ControlError, "unsupported schema version"):
+            await self.call("health", version=2)
+        with self.assertRaisesRegex(ControlError, "deadline has elapsed"):
+            await self.call(
+                "health", deadline=utc_text(self.store.clock.now() - timedelta(seconds=1))
+            )
+        self.assertEqual(await self.call("health"), {"live": True})
+        self.assertEqual(await self.call("readiness"), {"ready": True})
+
+    async def test_cli_and_export_use_socket_without_database_access(self):
+        if not self.named_socket:
+            self.skipTest("host denies Unix pathname socket binding")
+        calls = [
+            ("status",),
+            ("pause",),
+            ("replay", "--limit", "1"),
+            ("export", "--output", str(self.home / "verified-export")),
+        ]
+        for command, *args in calls:
+            completed = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-m",
+                "challenge_lab.cli",
+                command,
+                "--socket",
+                str(self.socket),
+                *args,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, stderr = await asyncio.wait_for(completed.communicate(), 5)
+            self.assertEqual(completed.returncode, 0, stderr.decode())
+            self.assertIsInstance(json.loads(stdout), dict)
+        output = self.home / "verified-export"
+        source = (output / "source").read_bytes()
+        manifest = json.loads((output / "manifest.json").read_bytes())
+        self.assertEqual(source, self.store.artifacts.read(self.baseline))
+        self.assertEqual(manifest["source_hash"], self.baseline)
+
+    async def test_refuses_to_replace_a_live_or_non_socket_endpoint(self):
+        other = self.home / "unrelated.sock"
+        other.write_text("preserve", encoding="utf-8")
+        with self.assertRaisesRegex(ControlError, "unexpected entry"):
+            Endpoint(self.store, other)._prepare_socket()
+        self.assertEqual(other.read_text(encoding="utf-8"), "preserve")
+        if not self.named_socket:
+            self.skipTest("host denies Unix pathname socket binding")
+        with self.assertRaisesRegex(ControlError, "another process listens"):
+            Endpoint(self.store, self.socket)._prepare_socket()
+        stale = self.home / "stale.sock"
+        with socket.socket(socket.AF_UNIX) as old:
+            old.bind(str(stale))
+        Endpoint(self.store, stale)._prepare_socket()
+        self.assertFalse(stale.exists())
