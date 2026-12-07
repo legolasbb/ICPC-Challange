@@ -117,7 +117,10 @@ class JobPacket:
         values["deadline"] = _read_time(values["deadline"])
         values["evidence_hashes"] = read_array(values.get("evidence_hashes", []), "evidence_hashes")
         values["allowed_paths"] = read_array(values.get("allowed_paths", []), "allowed_paths")
-        return cls(**values)
+        packet = cls(**values)
+        # Check the emitted size after filling defaults and normalizing the deadline.
+        packet.to_json()
+        return packet
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -160,7 +163,7 @@ def _read_follow_up(value: object) -> AnalystRequest | DelegationRequest | None:
                 trial_ids=read_array(fields["trial_ids"], "trial_ids"),
                 max_calls=fields["max_calls"],
             )
-        case "request_implementer":
+        case "request_hydrogen":
             fields = check_fields(value, {"action", "task", "allowed_paths", "check", "max_calls"})
             return DelegationRequest(
                 task=fields["task"],
@@ -211,7 +214,7 @@ class JobResult:
             raise ContractError("only the orchestrator may request an analyst")
         if isinstance(self.follow_up, DelegationRequest):
             if job.role is not Role.SENIOR:
-                raise ContractError("only the senior may request an implementer")
+                raise ContractError("only the senior may request Hydrogen")
             if not set(self.follow_up.allowed_paths).issubset(job.allowed_paths):
                 raise ContractError("delegation path is outside the job allowlist")
 
@@ -220,7 +223,7 @@ class JobResult:
         if isinstance(self.follow_up, AnalystRequest):
             values["follow_up"]["action"] = "request_analyst"
         if isinstance(self.follow_up, DelegationRequest):
-            values["follow_up"]["action"] = "request_implementer"
+            values["follow_up"]["action"] = "request_hydrogen"
         return dump_json(values)
 
     @classmethod
@@ -239,6 +242,7 @@ class JobResult:
         values["follow_up"] = _read_follow_up(values.get("follow_up"))
         result = cls(**values)
         result.validate_for(job)
+        result.to_json()  # Check the emitted size after filling defaults.
         return result
 
 

@@ -42,6 +42,8 @@ def require_integer(value: object, name: str, minimum: int, maximum: int) -> Non
 def require_text(value: object, name: str, limit: int) -> None:
     if not isinstance(value, str) or not value.strip() or "\0" in value or len(value) > limit:
         raise ContractError(f"{name} must be nonempty text of at most {limit} characters")
+    if re.search(r"[\ud800-\udfff]", value):
+        raise ContractError(f"{name} must be valid UTF-8 text")
 
 
 def require_identifier(value: object, name: str) -> None:
@@ -114,9 +116,12 @@ def load_json(message: bytes | str) -> object:
 
 
 def dump_json(value: object) -> bytes:
-    encoded = json.dumps(value, separators=(",", ":"), sort_keys=True, allow_nan=False).encode(
-        "utf-8"
-    )
+    try:
+        encoded = json.dumps(
+            value, separators=(",", ":"), sort_keys=True, allow_nan=False, ensure_ascii=False
+        ).encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise ContractError("message must be valid UTF-8 JSON") from error
     if len(encoded) > MAX_MESSAGE_BYTES:
         raise ContractError(f"message exceeds {MAX_MESSAGE_BYTES} bytes")
     return encoded

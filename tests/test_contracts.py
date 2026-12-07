@@ -64,6 +64,78 @@ class ContractTests(unittest.TestCase):
         )
         self.assertEqual(JobResult.from_json(delegated.to_json(), senior), delegated)
 
+    def test_reads_documented_hydrogen_request(self) -> None:
+        follow_up = json.loads(
+            """{"action":"request_hydrogen",
+                "task":"Extract the existing tie-break comparison without changing ordering",
+                "allowed_paths":["src/order.cpp"],
+                "check":"Run the development ordering fixture","max_calls":1}"""
+        )
+        allowed_paths = ("src/order.cpp",)
+        senior = replace(self.packet, role=Role.SENIOR, allowed_paths=allowed_paths)
+        result = json.loads(self.result.to_json())
+        result["artifact_paths"] = []
+        result["follow_up"] = follow_up
+        message = json.dumps(result)
+
+        delegated = JobResult.from_json(message, senior)
+        self.assertIsInstance(delegated.follow_up, DelegationRequest)
+        self.assertEqual(json.loads(delegated.to_json())["follow_up"], follow_up)
+        with self.assertRaisesRegex(ContractError, "only the senior"):
+            JobResult.from_json(message, replace(senior, role=Role.ORCHESTRATOR))
+
+    def test_packet_round_trips_utf8_and_paired_escapes(self) -> None:
+        packet = json.loads(self.packet.to_json())
+        packet["task"] = "Sprawdź 🚀"
+        decoded = JobPacket.from_json(json.dumps(packet))
+        encoded = decoded.to_json()
+
+        self.assertEqual(decoded.task, packet["task"])
+        self.assertIn(packet["task"].encode("utf-8"), encoded)
+        self.assertEqual(JobPacket.from_json(encoded), decoded)
+
+    def test_multibyte_result_at_byte_limit(self) -> None:
+        result = json.loads(self.result.to_json())
+        result["uncertainties"] = [f"{index} {'🚀' * 508}" for index in range(31)]
+        base = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        result["summary"] += "x" * (MAX_MESSAGE_BYTES - len(base))
+        message = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self.assertEqual(len(message), MAX_MESSAGE_BYTES)
+
+        decoded = JobResult.from_json(message, self.packet)
+        serialized = decoded.to_json()
+        self.assertEqual(len(serialized), MAX_MESSAGE_BYTES)
+        self.assertIn("🚀".encode("utf-8"), serialized)
+        self.assertEqual(JobResult.from_json(serialized, self.packet), decoded)
+
+        with self.assertRaisesRegex(ContractError, "message exceeds"):
+            JobResult.from_json(message + b" ", self.packet)
+
+        del result["artifact_paths"]
+        sparse = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        result["summary"] += "x" * (MAX_MESSAGE_BYTES - len(sparse))
+        message = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self.assertEqual(len(message), MAX_MESSAGE_BYTES)
+        with self.assertRaisesRegex(ContractError, "message exceeds"):
+            JobResult.from_json(message, self.packet)
+
+    def test_rejects_lone_surrogates(self) -> None:
+        packet = json.loads(self.packet.to_json())
+        result = json.loads(self.result.to_json())
+        for surrogate in ("\ud800", "\udfff"):
+            with self.subTest(surrogate=surrogate):
+                packet["task"] = f"spurious {surrogate}"
+                with self.assertRaises(ContractError):
+                    JobPacket.from_json(json.dumps(packet).encode("utf-8"))
+                with self.assertRaises(ContractError):
+                    JobPacket.from_json(json.dumps(packet, ensure_ascii=False))
+
+                result["follow_up"]["question"] = f"spurious {surrogate}"
+                with self.assertRaises(ContractError):
+                    JobResult.from_json(json.dumps(result), self.packet)
+                with self.assertRaises(ContractError):
+                    replace(self.result, summary=f"spurious {surrogate}")
+
     def test_rejects_bad_job_packets(self) -> None:
         packet = json.loads(self.packet.to_json())
         cases = {
