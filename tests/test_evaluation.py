@@ -69,6 +69,15 @@ class ToyEvaluationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "distinct inputs"):
             freeze_suite("toy-bad", [suite.cases[0].definition] * 2)
 
+    def test_case_spec_rejects_an_instance_from_different_generation_parameters(self) -> None:
+        case = default_toy_suite().cases[1]
+        for change in ({"seed": 43}, {"size": 6}, {"count_limit": 3}):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "does not match"):
+                CaseSpec(replace(case.definition, **change), case.instance)
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            replace(case, instance=ToyInstance((1, 2, 3, 4, 5), case.instance.count_limit))
+        self.assertEqual(CaseSpec(case.definition, case.instance), case)
+
     def test_comparisons_improve_tie_or_regress_and_ignore_pair_order(self) -> None:
         suite = default_toy_suite()
         result = evaluate_pair(suite, ToyFixture.BASELINE, ToyFixture.CHALLENGER, repetitions=2)
@@ -182,8 +191,10 @@ class ToyEvaluationTests(unittest.TestCase):
             evaluate_pair(suite, candidate, ToyFixture.BASELINE)
 
     def test_replay_an_exact_candidate_output(self) -> None:
-        case = CaseSpec(CaseDefinition(Stage.SMOKE, 1, 3, 1), ToyInstance((3, 9, 2), 1))
+        suite = freeze_suite("toy-replay", [CaseDefinition(Stage.SMOKE, 1, 3, 1)])
+        case = suite.cases[0]
         first = score_case(case, Execution(RunStatus.OK, b"[1]", b""))
-        replayed = score_case(case, Execution(RunStatus.OK, b"[1]", b""))
+        replay_case = FrozenSuite.replay(suite.private_manifest()).cases[0]
+        replayed = score_case(replay_case, Execution(RunStatus.OK, b"[1]", b""))
         self.assertEqual(replayed, first)
-        self.assertEqual(first.toy_score, 9)
+        self.assertEqual(first.toy_score, 73)

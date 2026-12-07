@@ -71,10 +71,19 @@ class CaseDefinition:
             raise ValueError("unsupported toy stage")
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class CaseSpec:
     definition: CaseDefinition = field(repr=False)
     instance: ToyInstance = field(repr=False)
+
+    def __init__(self, definition: CaseDefinition, instance: ToyInstance | None = None) -> None:
+        generated = generate_instance(
+            seed=definition.seed, size=definition.size, count_limit=definition.count_limit
+        )
+        if instance is not None and (type(instance) is not ToyInstance or instance != generated):
+            raise ValueError("case instance does not match its generation parameters")
+        object.__setattr__(self, "definition", definition)
+        object.__setattr__(self, "instance", generated)
 
     @property
     def case_id(self) -> str:
@@ -95,6 +104,8 @@ class FrozenSuite:
         require_text(self.dataset_version, "dataset version", 64)
         if not isinstance(self.cases, tuple) or not 1 <= len(self.cases) <= MAX_SUITE_CASES:
             raise ValueError(f"a frozen suite requires 1–{MAX_SUITE_CASES} cases")
+        if any(type(case) is not CaseSpec for case in self.cases):
+            raise ValueError("a frozen suite requires generated case specifications")
         if len({case.case_id for case in self.cases}) != len(self.cases):
             raise ValueError("a frozen suite requires distinct inputs across all stages")
 
@@ -158,13 +169,7 @@ def freeze_suite(
 ) -> FrozenSuite:
     return FrozenSuite(
         dataset_version,
-        tuple(
-            CaseSpec(
-                case,
-                generate_instance(seed=case.seed, size=case.size, count_limit=case.count_limit),
-            )
-            for case in islice(cases, MAX_SUITE_CASES + 1)
-        ),
+        tuple(CaseSpec(case) for case in islice(cases, MAX_SUITE_CASES + 1)),
         resources,
     )
 

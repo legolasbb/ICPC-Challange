@@ -25,18 +25,24 @@ _CONTROL_TIMEOUT = 10
 _LABEL = "challenge-lab.runner=v1"
 _IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
 _CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
+_CONTAINER_NAME_PREFIX = "challenge-lab-eval-"
+_CONTAINER_NAME = re.compile(_CONTAINER_NAME_PREFIX + r"[0-9a-f]{32}")
 _LOCK = Lock()
+_READY = b"challenge-lab-ready-v1\n"
 
-_BUILD = """
+_BUILD = f"""
 import marshal, sys
-code = compile(sys.stdin.buffer.read(), '<candidate>', 'exec', dont_inherit=True)
+source = sys.stdin.buffer.read()
+sys.stdout.buffer.write({_READY!r})
+code = compile(source, '<candidate>', 'exec', dont_inherit=True)
 sys.stdout.buffer.write(marshal.dumps(code))
 """
-_RUN = """
+_RUN = f"""
 import marshal, sys
 length = int.from_bytes(sys.stdin.buffer.read(4), 'big')
 code = marshal.loads(sys.stdin.buffer.read(length))
-exec(code, {'__name__': '__main__', '__file__': '<candidate>'})
+sys.stdout.buffer.write({_READY!r})
+exec(code, {{'__name__': '__main__', '__file__': '<candidate>'}})
 """
 
 
@@ -110,6 +116,7 @@ class DockerRunner:
         *,
         socket: Path = Path("/var/run/docker.sock"),
         executable: Path = Path("/usr/bin/docker"),
+        state_directory: Path | None = None,
     ) -> None:
         if not _IMAGE_ID.fullmatch(image_id):
             raise IsolationUnavailable("runner requires an approved Docker image ID, not a tag")
@@ -158,6 +165,18 @@ class DockerRunner:
             raise IsolationUnavailable(
                 "runner image must be an approved Linux image without volumes"
             )
+        daemon_id = info.get("ID")
+        if not isinstance(daemon_id, str) or not daemon_id:
+            self._config.cleanup()
+            raise IsolationUnavailable("Docker must report a stable daemon ID")
+        if state_directory is None:
+            state_directory = Path.home() / ".local/state/challenge-lab/runner"
+        self._state_directory = state_directory.absolute() / sha256(daemon_id.encode()).hexdigest()
+        try:
+            self._state_directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        except OSError as error:
+            self._config.cleanup()
+            raise IsolationUnavailable("runner cleanup state directory is unavailable") from error
         self.image_id = image_id
         self.environment = {
             "image_id": image_id,
@@ -165,9 +184,8 @@ class DockerRunner:
             "daemon_architecture": info.get("Architecture"),
             "kernel": info.get("KernelVersion"),
             "docker_version": info.get("ServerVersion"),
-            "runner_version": 1,
+            "runner_version": 2,
         }
-        self._healthy = True
 
     def build(self, source: CandidateSource, resources: ResourceSettings) -> BuildResult:
         result = self._execute(_BUILD, source.contents, resources, MAX_ARTIFACT_BYTES)
@@ -261,50 +279,71 @@ class DockerRunner:
     def _execute(
         self, program: str, payload: bytes, resources: ResourceSettings, stdout_limit: int
     ) -> Execution:
-        with _LOCK:
-            if not self._healthy or resources.max_processes < 2 or resources.worker_memory_mib < 6:
-                return Execution(RunStatus.INFRA_ERROR)
-            name = "challenge-lab-eval-" + uuid4().hex
-            deadline = time.monotonic() + resources.job_timeout_seconds
-            result = Execution(RunStatus.INFRA_ERROR)
-            try:
-                created = self._control(
-                    "container",
-                    "create",
-                    *self._create_options(name, resources),
-                    self.image_id,
-                    "--signal=KILL",
-                    str(resources.job_timeout_seconds + _CONTROL_TIMEOUT),
-                    "/usr/local/bin/python3",
-                    "-P",
-                    "-S",
-                    "-s",
-                    "-B",
-                    "-u",
-                    "-c",
-                    program,
-                    timeout=min(_CONTROL_TIMEOUT, resources.job_timeout_seconds),
-                )
-                if created.returncode == 0:
-                    container_id = created.stdout.decode("ascii").strip()
-                    if not _CONTAINER_ID.fullmatch(container_id):
-                        raise ValueError("invalid Docker container ID")
-                    if time.monotonic() < deadline:
-                        result = self._start(
-                            container_id,
-                            payload,
-                            deadline,
-                            stdout_limit,
-                            resources.max_output_bytes,
-                        )
-            except (OSError, ValueError, subprocess.SubprocessError):
-                pass
-            finally:
-                # Create can be interrupted before its response supplies the ID.
-                if not self._remove(name):
-                    self._healthy = False
-                    result = Execution(RunStatus.INFRA_ERROR)
-            return result
+        from fcntl import LOCK_EX, LOCK_NB, flock
+
+        if resources.max_processes < 2 or resources.worker_memory_mib < 6:
+            return Execution(RunStatus.INFRA_ERROR)
+        try:
+            with _LOCK, (self._state_directory / "lock").open("ab") as lock_file:
+                flock(lock_file, LOCK_EX | LOCK_NB)
+                for marker in self._state_directory.iterdir():
+                    if marker.name.startswith(_CONTAINER_NAME_PREFIX) and not self._reconcile(
+                        marker
+                    ):
+                        return Execution(RunStatus.INFRA_ERROR)
+                return self._execute_container(program, payload, resources, stdout_limit)
+        except OSError:
+            return Execution(RunStatus.INFRA_ERROR)
+
+    def _execute_container(
+        self, program: str, payload: bytes, resources: ResourceSettings, stdout_limit: int
+    ) -> Execution:
+        name = _CONTAINER_NAME_PREFIX + uuid4().hex
+        marker = self._state_directory / (name + ".pending")
+        marker.touch(mode=0o600, exist_ok=False)
+        self._sync_state()
+        startup_timeout = min(_CONTROL_TIMEOUT, resources.job_timeout_seconds)
+        deadline = time.monotonic() + startup_timeout
+        result = Execution(RunStatus.INFRA_ERROR)
+        try:
+            created = self._control(
+                "container",
+                "create",
+                *self._create_options(name, resources),
+                self.image_id,
+                "--signal=KILL",
+                str(resources.job_timeout_seconds + startup_timeout + _CONTROL_TIMEOUT),
+                "/usr/local/bin/python3",
+                "-P",
+                "-S",
+                "-s",
+                "-B",
+                "-u",
+                "-c",
+                program,
+                timeout=startup_timeout,
+            )
+            if created.returncode == 0:
+                container_id = created.stdout.decode("ascii").strip()
+                if not _CONTAINER_ID.fullmatch(container_id):
+                    raise ValueError("invalid Docker container ID")
+                marker = marker.rename(marker.with_suffix(".created"))
+                self._sync_state()
+                if time.monotonic() < deadline:
+                    result = self._start(
+                        container_id,
+                        payload,
+                        deadline,
+                        stdout_limit,
+                        resources.max_output_bytes,
+                        resources.job_timeout_seconds,
+                    )
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        finally:
+            if not self._reconcile(marker):
+                result = Execution(RunStatus.INFRA_ERROR)
+        return result
 
     def _start(
         self,
@@ -313,6 +352,7 @@ class DockerRunner:
         deadline: float,
         stdout_limit: int,
         stderr_limit: int,
+        work_timeout: float,
     ) -> Execution:
         started = time.monotonic()
         with subprocess.Popen(
@@ -330,14 +370,23 @@ class DockerRunner:
                     deadline,
                     stdout_limit,
                     stderr_limit,
+                    work_timeout=work_timeout,
                 )
             finally:
                 if process.poll() is None:
                     process.kill()
         elapsed = time.monotonic() - started
-        if status is not RunStatus.OK:
+        if status in (RunStatus.INFRA_ERROR, RunStatus.OUTPUT_LIMIT):
             return Execution(status, stdout, stderr, wall_seconds=elapsed)
         state = self._inspect("container", "inspect", "--format", "{{json .State}}", container_id)
+        if status is RunStatus.TIMEOUT:
+            if (
+                state.get("Status") != "running"
+                or state.get("Running") is not True
+                or state.get("Error")
+            ):
+                status = RunStatus.INFRA_ERROR
+            return Execution(status, stdout, stderr, wall_seconds=elapsed)
         exit_code = state.get("ExitCode")
         if state.get("Status") != "exited" or state.get("Error") or type(exit_code) is not int:
             status = RunStatus.INFRA_ERROR
@@ -349,11 +398,33 @@ class DockerRunner:
             status = RunStatus.INFRA_ERROR
         return Execution(status, stdout, stderr, exit_code, elapsed)
 
-    def _remove(self, name: str) -> bool:
+    def _sync_state(self) -> None:
+        descriptor = os.open(self._state_directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+    def _reconcile(self, marker: Path) -> bool:
+        if not _CONTAINER_NAME.fullmatch(marker.stem) or marker.suffix not in (
+            ".pending",
+            ".created",
+        ):
+            return False
+        if not self._remove(marker.stem, allow_absent=marker.suffix == ".created"):
+            return False
+        marker.unlink()
+        self._sync_state()
+        return True
+
+    def _remove(self, name: str, *, allow_absent: bool) -> bool:
         try:
             removed = self._control("container", "rm", "--force", name)
             if removed.returncode == 0:
                 return True
+            # An unacknowledged create can register after an empty listing.
+            if not allow_absent:
+                return False
             found = self._control(
                 "container", "ls", "--all", "--quiet", "--filter", f"name=^/{name}$"
             )
@@ -368,6 +439,8 @@ def _collect(
     deadline: float,
     stdout_limit: int,
     stderr_limit: int,
+    *,
+    work_timeout: float | None = None,
 ) -> tuple[RunStatus, bytes, bytes]:
     """Pump three pipes without buffering excess output or waiting on a blocked writer."""
     stdin, stdout, stderr = process.stdin, process.stdout, process.stderr
@@ -375,6 +448,8 @@ def _collect(
     output = {stdout: bytearray(), stderr: bytearray()}
     limits = {stdout: stdout_limit, stderr: stderr_limit}
     pending = memoryview(payload)
+    readiness = b"" if work_timeout is None else _READY
+    early_stderr_overflow = False
     status = RunStatus.OK
     with selectors.DefaultSelector() as selector:
         for stream in (stdout, stderr):
@@ -405,12 +480,37 @@ def _collect(
 
                 buffer = output[stream]
                 available = limits[stream] - len(buffer)
-                chunk = os.read(stream.fileno(), min(65536, available + 1))
+                prefix_bytes = len(readiness) if stream is stdout else 0
+                read_size = min(65536, available + prefix_bytes + 1)
+                if stream is stderr and early_stderr_overflow:
+                    read_size = 65536
+                chunk = os.read(stream.fileno(), read_size)
                 if not chunk:
                     selector.unregister(stream)
-                else:
-                    buffer.extend(chunk[:available])
-                    if len(chunk) > available:
+                    continue
+                if prefix_bytes:
+                    prefix = chunk[:prefix_bytes]
+                    if not readiness.startswith(prefix):
+                        status = RunStatus.INFRA_ERROR
+                        break
+                    readiness = readiness[len(prefix) :]
+                    chunk = chunk[len(prefix) :]
+                    if not readiness:
+                        assert work_timeout is not None
+                        now = time.monotonic()
+                        if now >= deadline:
+                            status = RunStatus.INFRA_ERROR
+                            break
+                        deadline = now + work_timeout
+                        if early_stderr_overflow:
+                            status = RunStatus.OUTPUT_LIMIT
+                            break
+                buffer.extend(chunk[:available])
+                if len(chunk) > available:
+                    if readiness:
+                        # Drain without storing excess while Docker delivers readiness on stdout.
+                        early_stderr_overflow = True
+                    else:
                         status = RunStatus.OUTPUT_LIMIT
                         break
         if status is RunStatus.OK:
@@ -418,4 +518,6 @@ def _collect(
                 process.wait(timeout=max(0, deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
                 status = RunStatus.TIMEOUT
+    if readiness:
+        status = RunStatus.INFRA_ERROR
     return status, bytes(output[stdout]), bytes(output[stderr])
