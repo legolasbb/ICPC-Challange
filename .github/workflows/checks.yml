@@ -1,0 +1,31 @@
+name: Checks
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  foundation:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
+        with:
+          persist-credentials: false
+      - name: Verify native Linux AMD64
+        run: test "$(uname -sm)" = "Linux x86_64"
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.13.7"
+          python-version: "3.13"
+          enable-cache: false
+      - run: make setup
+      - run: make check
+      - run: make test
+      - name: Exercise the offline CLI
+        run: |
+          uv run --locked challenge-lab validate-config config/example.toml
+          uv run --locked challenge-lab toy --config config/example.toml --seed 42

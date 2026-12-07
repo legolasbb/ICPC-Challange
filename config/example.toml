@@ -1,0 +1,10 @@
+version = 1
+provider = "mock"
+
+[resources]
+max_active_jobs = 1
+worker_cpu_millicores = 1250
+worker_memory_mib = 2048
+job_timeout_seconds = 60
+max_processes = 64
+max_output_bytes = 65536

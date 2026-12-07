@@ -1,0 +1,26 @@
+[build-system]
+requires = ["uv_build==0.13.7"]
+build-backend = "uv_build"
+
+[project]
+name = "challenge-lab"
+version = "0.1.0"
+description = "Offline foundation for reproducible challenge experiments"
+readme = "README.md"
+requires-python = ">=3.13"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = []
+
+[project.scripts]
+challenge-lab = "challenge_lab.cli:main"
+
+[dependency-groups]
+dev = ["ruff==0.17.6"]
+
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I"]
