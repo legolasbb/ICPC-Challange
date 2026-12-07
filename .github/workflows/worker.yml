@@ -1,0 +1,37 @@
+name: Antigravity worker image
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  worker:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        env:
+          GIT_DEFAULT_HASH: sha256
+        with:
+          persist-credentials: false
+      - name: Verify native Linux AMD64
+        run: test "$(uname -sm)" = "Linux x86_64"
+      - name: Build with a reviewed test fixture
+        run: |
+          mkdir -p "$RUNNER_TEMP/worker-cli"
+          cp tests/fixtures/provider/fake_agy.py "$RUNNER_TEMP/worker-cli/agy"
+          hash="$(sha256sum "$RUNNER_TEMP/worker-cli/agy" | cut -d ' ' -f 1)"
+          docker build --platform linux/amd64 --file deploy/worker.Dockerfile \
+            --build-context "worker_cli=$RUNNER_TEMP/worker-cli" \
+            --build-arg "AGY_SHA256=$hash" --build-arg 'AGY_VERSION=agy test-1.0' \
+            --tag challenge-worker:fixture .
+      - name: Inspect image and start without credentials or network
+        run: |
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' challenge-worker:fixture)" = linux/amd64
+          test "$(docker image inspect --format '{{.Config.User}}' challenge-worker:fixture)" = worker
+          docker run --rm --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges challenge-worker:fixture
+          docker run --rm --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges challenge-worker:fixture verify-binary \
+            --workspace /workspace --version 'agy test-1.0'
