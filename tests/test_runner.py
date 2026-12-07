@@ -161,8 +161,11 @@ class RunnerBoundaryTests(unittest.TestCase):
                     case ("container", "rm", "--force", name):
                         if name in existing:
                             existing.remove(name)
-                            return subprocess.CompletedProcess(args, 0)
-                        return subprocess.CompletedProcess(args, 1)
+                            return subprocess.CompletedProcess(args, 0, stdout=f"{name}\n".encode())
+                        error = f"Error response from daemon: No such container: {name}\n"
+                        return subprocess.CompletedProcess(
+                            args, 0, stdout=b"", stderr=error.encode()
+                        )
                     case _:
                         self.fail(f"unexpected Docker command {args}")
 

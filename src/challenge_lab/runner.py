@@ -420,9 +420,10 @@ class DockerRunner:
     def _remove(self, name: str, *, allow_absent: bool) -> bool:
         try:
             removed = self._control("container", "rm", "--force", name)
-            if removed.returncode == 0:
+            if removed.returncode == 0 and removed.stdout == f"{name}\n".encode("ascii"):
                 return True
-            # An unacknowledged create can register after an empty listing.
+            # Docker can exit successfully when the name is absent. An unacknowledged
+            # create can still register after this response or an empty listing.
             if not allow_absent:
                 return False
             found = self._control(

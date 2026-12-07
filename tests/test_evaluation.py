@@ -1,6 +1,6 @@
 import json
 import unittest
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from challenge_lab.config import ResourceSettings
 from challenge_lab.evaluation import (
@@ -68,6 +68,20 @@ class ToyEvaluationTests(unittest.TestCase):
             FrozenSuite.replay(changed)
         with self.assertRaisesRegex(ValueError, "distinct inputs"):
             freeze_suite("toy-bad", [suite.cases[0].definition] * 2)
+
+    def test_freeze_rejects_dataclass_subclasses_that_change_the_manifest_schema(self) -> None:
+        @dataclass(frozen=True, slots=True)
+        class ExtendedDefinition(CaseDefinition):
+            note: str = "extra case field"
+
+        @dataclass(frozen=True, slots=True)
+        class ExtendedResources(ResourceSettings):
+            note: str = "extra resource field"
+
+        with self.assertRaisesRegex(ValueError, "requires a CaseDefinition"):
+            freeze_suite("toy-test", [ExtendedDefinition(Stage.SMOKE, 1, 3, 1)])
+        with self.assertRaisesRegex(ValueError, "requires ResourceSettings"):
+            freeze_suite("toy-test", [CaseDefinition(Stage.SMOKE, 1, 3, 1)], ExtendedResources())
 
     def test_case_spec_rejects_an_instance_from_different_generation_parameters(self) -> None:
         case = default_toy_suite().cases[1]

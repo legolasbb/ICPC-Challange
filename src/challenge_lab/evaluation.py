@@ -77,6 +77,8 @@ class CaseSpec:
     instance: ToyInstance = field(repr=False)
 
     def __init__(self, definition: CaseDefinition, instance: ToyInstance | None = None) -> None:
+        if type(definition) is not CaseDefinition:
+            raise ValueError("a case specification requires a CaseDefinition")
         generated = generate_instance(
             seed=definition.seed, size=definition.size, count_limit=definition.count_limit
         )
@@ -102,6 +104,8 @@ class FrozenSuite:
 
     def __post_init__(self) -> None:
         require_text(self.dataset_version, "dataset version", 64)
+        if type(self.resources) is not ResourceSettings:
+            raise ValueError("a frozen suite requires ResourceSettings")
         if not isinstance(self.cases, tuple) or not 1 <= len(self.cases) <= MAX_SUITE_CASES:
             raise ValueError(f"a frozen suite requires 1–{MAX_SUITE_CASES} cases")
         if any(type(case) is not CaseSpec for case in self.cases):
