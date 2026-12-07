@@ -1,11 +1,14 @@
 import os
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 from uuid import uuid4
 
 from challenge_lab.actions import apply_pending
@@ -15,7 +18,7 @@ from challenge_lab.control import Command, ControlError
 from challenge_lab.read_model import page, snapshot
 from challenge_lab.scheduler import Scheduler, _workspace_lock
 from challenge_lab.store import Store, digest, json_text
-from challenge_lab.synthetic_worker import SOURCE_FORMAT
+from challenge_lab.synthetic_worker import PREPARED_INPUT, SOURCE_FORMAT, START_PROOF
 
 
 def initialize(store: Store) -> str:
@@ -264,7 +267,7 @@ class ControllerTests(unittest.TestCase):
                 self.assertIsNone(self.scheduler.running)
                 attempt = self.store.row("SELECT * FROM attempts WHERE job_id = ?", job_id)
                 self.assertFalse(
-                    (self.store.workspaces / attempt["workspace"] / "input.json").exists()
+                    (self.store.workspaces / attempt["workspace"] / PREPARED_INPUT).exists()
                 )
                 self.assertEqual(attempt["usage_status"], "not_launched")
         self.assertEqual(self.scheduler.usage("toy")["trials"], 0)
@@ -286,6 +289,135 @@ class ControllerTests(unittest.TestCase):
                 self.assertEqual((job["state"], job["reason"]), ("failed", reason))
                 self.assertIsNone(self.scheduler.running)
         self.assertEqual(self.scheduler.usage("toy")["reserved_wall_seconds"], 0)
+
+    def test_upgrade_clears_family_establishment_from_legacy_launch_gate_failure(self):
+        established = self.enqueue("prior launch", family="other", parameters={"score": 2})
+        failed = self.enqueue("legacy claim with changed launch gate", priority=10)
+        self.apply("set_mode", {"mode": "autonomous"})
+        self.wait_until(lambda: self.job(established)["state"] == "completed")
+        self.assertEqual(self.scheduler._claim()["job_id"], failed)
+        # Model the terminal records left by the version that established families on claim.
+        with self.store.write():
+            self.store.db.execute("PRAGMA user_version = 1")
+            self.store.db.execute("UPDATE families SET established = 1 WHERE id = 'parameters'")
+            self.store.db.execute(
+                "UPDATE jobs SET state = 'failed', reason = 'launch_gate_changed', "
+                "lease_expiry = NULL WHERE id = ?",
+                (failed,),
+            )
+            self.store.db.execute(
+                "UPDATE attempts SET finished_at = ?, exit_class = 'launch_gate_changed' "
+                "WHERE job_id = ?",
+                (self.store.now(), failed),
+            )
+        self.reopen()
+        self.assertEqual(self.scheduler.usage("toy")["trials"], 1)
+        self.assertEqual(
+            self.store.row("SELECT usage_status FROM attempts WHERE job_id = ?", failed)[0],
+            "not_launched",
+        )
+        self.apply("set_mode", {"mode": "supervised"})
+        parent = self.store.campaign("toy")["incumbent"]
+        followup = self.enqueue("unapproved work from unused family", parent=parent, priority=90)
+        eligible = self.enqueue("established family followup", family="other", parent=parent)
+        self.wait_until(lambda: self.job(eligible)["state"] == "completed")
+        self.assertEqual(self.job(followup)["state"], "queued")
+        _, reason = self.scheduler.next_work(self.store.campaign("toy"))
+        self.assertEqual(reason, "approval_required")
+        self.approve(followup)
+        self.wait_until(lambda: self.job(followup)["state"] == "completed")
+
+    def test_killed_after_packet_persistence_recovers_same_unstarted_trial(self):
+        self.apply("update_limits", {"max_trials": 1})
+        job_id = self.enqueue("recover prepared trial", parameters={"score": 11})
+        self.approve(job_id)
+        self.apply("set_mode", {"mode": "autonomous"})
+        self.crash_supervisor(
+            "from signal import SIGKILL\n"
+            "from challenge_lab.scheduler import subprocess\n"
+            "from challenge_lab.synthetic_worker import PREPARED_INPUT\n"
+            "def kill_before_spawn(*args, cwd, **kwargs):\n"
+            "    assert (cwd / PREPARED_INPUT).is_file()\n"
+            "    os.kill(os.getpid(), SIGKILL)\n"
+            "subprocess.Popen = kill_before_spawn\n"
+            "scheduler.tick()\n",
+            -signal.SIGKILL,
+        )
+        attempt = self.store.row("SELECT * FROM attempts WHERE job_id = ?", job_id)
+        workspace = self.store.workspaces / attempt["workspace"]
+        self.assertTrue((workspace / PREPARED_INPUT).is_file())
+        self.assertFalse((workspace / START_PROOF).exists())
+        self.apply("set_mode", {"mode": "benchmark_only"})
+        self.wait_until(lambda: self.job(job_id)["state"] == "completed")
+        self.assertEqual(self.store.row("SELECT id FROM attempts")[0], attempt["id"])
+        self.assertEqual(self.scheduler.usage("toy")["trials"], 1)
+        self.assertEqual(self.store.row("SELECT count(*) FROM trials")[0], 1)
+
+    def test_killed_after_worker_start_preserves_usage_without_relaunch(self):
+        job_id = self.enqueue("recover failed started trial", parameters={"fail": True})
+        self.apply("set_mode", {"mode": "autonomous"})
+        self.crash_supervisor(
+            "from signal import SIGKILL\n"
+            "from challenge_lab.synthetic_worker import START_PROOF\n"
+            "scheduler.tick()\n"
+            "assert scheduler.running.process.wait(timeout=3) == 1\n"
+            "attempt = store.row('SELECT workspace FROM attempts')\n"
+            "assert (store.workspaces / attempt[0] / START_PROOF).is_file()\n"
+            "os.kill(os.getpid(), SIGKILL)\n",
+            -signal.SIGKILL,
+        )
+        with patch("challenge_lab.scheduler.subprocess.Popen", side_effect=AssertionError):
+            self.scheduler.tick()
+        job = self.job(job_id)
+        self.assertEqual((job["state"], job["reason"]), ("failed", "interrupted_or_invalid_output"))
+        self.assertEqual(self.scheduler.usage("toy")["trials"], 1)
+
+    def test_legacy_proofless_output_requires_open_lease_after_workspace_lock(self):
+        for crosses_expiry in (True, False):
+            with self.subTest(crosses_expiry=crosses_expiry):
+                job_id = self.enqueue(f"legacy packet {crosses_expiry}")
+                self.apply("set_mode", {"mode": "autonomous"})
+                attempt = self.scheduler._claim()
+                job = self.job(job_id)
+                lease_end = datetime.fromisoformat(job["lease_expiry"])
+                workspace = self.store.workspaces / attempt["workspace"]
+                workspace.mkdir(mode=0o700)
+                (workspace / "input.json").write_text('{"timeout_seconds": 10}', encoding="ascii")
+                self.store.clock = FixedClock(lease_end - timedelta(microseconds=1))
+
+                @contextmanager
+                def lock_after_output(path):
+                    if crosses_expiry:
+                        self.store.clock = FixedClock(lease_end)
+                    source = {"format": SOURCE_FORMAT, "score": 11, "input_hash": job["input_hash"]}
+                    (workspace / "completed.json").write_text(
+                        json_text({"attempt_id": attempt["id"], "source": source}), encoding="ascii"
+                    )
+                    with _workspace_lock(path) as lock:
+                        yield lock
+
+                with patch("challenge_lab.scheduler._workspace_lock", lock_after_output):
+                    self.scheduler.tick()
+                self.assertEqual(
+                    self.job(job_id)["state"], "timed_out" if crosses_expiry else "completed"
+                )
+                self.assertEqual(
+                    self.store.row("SELECT count(*) FROM trials")[0], int(not crosses_expiry)
+                )
+
+    def test_legacy_ambiguous_packet_keeps_reservation_without_relaunch(self):
+        job_id = self.enqueue("legacy packet without completion")
+        self.apply("set_mode", {"mode": "autonomous"})
+        attempt = self.scheduler._claim()
+        workspace = self.store.workspaces / attempt["workspace"]
+        workspace.mkdir(mode=0o700)
+        (workspace / "input.json").write_text('{"timeout_seconds": 10}', encoding="ascii")
+        self.reopen()
+        with patch("challenge_lab.scheduler.subprocess.Popen", side_effect=AssertionError):
+            self.scheduler.tick()
+        job = self.job(job_id)
+        self.assertEqual((job["state"], job["reason"]), ("failed", "interrupted_or_invalid_output"))
+        self.assertEqual(self.scheduler.usage("toy")["trials"], 1)
 
     def test_restart_does_not_duplicate_a_live_orphan(self):
         job_id = self.enqueue("recover orphan", parameters={"delay_ms": 400, "score": 13})

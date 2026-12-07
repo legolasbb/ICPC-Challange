@@ -100,9 +100,12 @@ supervisor lock. A lease inherited by an active synthetic worker prevents
 another dispatch until that worker finishes. Verified results can be committed
 from the durable workspace after a controller crash. The worker records completion
 only after making its output durable within the lease, so an on-time result can
-still be committed after expiry. A claim without a launch packet is checked
-against current dispatch rules and budget before it can start. A staged source artifact
-becomes a candidate only when its trial and promotion decision commit together.
+still be committed after expiry. The synthetic worker also records durable
+proof of start before executing a trial. If recovery acquires the workspace lock
+without that proof, it can reuse the prepared attempt after checking current
+dispatch rules and budget. Older packets without start tracking retain their
+reservation when launch is uncertain. A staged source artifact becomes a
+candidate only when its trial and promotion decision commit together.
 Provider attempts with ambiguous usage remain blocked for reconciliation.
 
 Run `make setup`, `make check` and `make test` from the checkout. The tests

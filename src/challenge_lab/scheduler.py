@@ -21,7 +21,7 @@ from .artifacts import atomic_file, sync_directory
 from .contracts import CampaignMode, Role, _read_time
 from .control import ControlError, unsupported_worker_limits, utc_text
 from .store import Row, Store, digest, json_text
-from .synthetic_worker import COMPLETION_PROOF, SOURCE_FORMAT
+from .synthetic_worker import COMPLETION_PROOF, PREPARED_INPUT, SOURCE_FORMAT, START_PROOF
 
 PROVIDER_KINDS = {"provider", "review"}
 SYNTHETIC_KINDS = {"local", "restore", "compare"}
@@ -301,7 +301,7 @@ class Scheduler:
             "parameters": configuration.get("configuration", {}).get("parameters", {}),
             "source": source,
         }
-        atomic_file(workspace / "input.json", json_text(packet).encode())
+        atomic_file(workspace / PREPARED_INPUT, json_text(packet).encode())
         if time.monotonic_ns() >= deadline_ns:
             raise TimeoutError("lease expired before launch")
         process = subprocess.Popen(
@@ -322,8 +322,6 @@ class Scheduler:
             pass_fds=(lock,),
         )
         self.running = Running(attempt["id"], process, deadline_ns)
-        with self.store.write():
-            self._establish_family(job)
 
     def _establish_family(self, job: Row) -> None:
         self.store.db.execute(
@@ -332,9 +330,11 @@ class Scheduler:
         )
 
     def _record_exit(
-        self, attempt: Row, job: Row, state: str, reason: str, *, launched: bool = True
+        self, attempt: Row, job: Row, state: str, reason: str, *, launched: bool | None
     ) -> None:
         with self.store.write():
+            if launched:
+                self._establish_family(job)
             if state == "cancelled":
                 set_job_cancelled(self.store, job)
             else:
@@ -351,7 +351,7 @@ class Scheduler:
                 (
                     self.store.now(),
                     reason,
-                    attempt["usage_status"] if launched else "not_launched",
+                    attempt["usage_status"] if launched is not False else "not_launched",
                     attempt["id"],
                 ),
             )
@@ -501,21 +501,6 @@ class Scheduler:
         if expiry <= self.store.now():
             self._record_exit(attempt, job, "timed_out", "timeout", launched=False)
             return
-        if job["established"] and not self.store.row(
-            "SELECT 1 FROM jobs JOIN attempts ON attempts.job_id = jobs.id "
-            "WHERE jobs.campaign_id = ? AND jobs.family_id = ? AND attempts.id != ? "
-            "AND attempts.usage_status != 'not_launched' LIMIT 1",
-            campaign_id,
-            job["family_id"],
-            attempt["id"],
-        ):
-            # Older controllers marked a family's first claim established before launch.
-            with self.store.write():
-                self.store.db.execute(
-                    "UPDATE families SET established = 0 WHERE campaign_id = ? AND id = ?",
-                    (campaign_id, job["family_id"]),
-                )
-                job = self.store.row(JOB_GATE_QUERY + "WHERE jobs.id = ?", job_id)
         blocked = self.campaign_block(campaign)
         if blocked is None and campaign["evaluation_hash"] != attempt["evaluation_hash"]:
             blocked = "approval_scope_changed"
@@ -556,8 +541,12 @@ class Scheduler:
         if expired:
             return False
         # A legacy result can only be verified while its lease is still open.
-        with (workspace / "input.json").open("rb") as file:
-            return "deadline_ns" not in load_json(file.read())
+        legacy_input = workspace / "input.json"
+        if not legacy_input.exists():
+            return False
+        with legacy_input.open("rb") as file:
+            predates_completion_proof = "deadline_ns" not in load_json(file.read())
+        return predates_completion_proof and self.store.now() < job["lease_expiry"]
 
     def _recover_or_monitor(self, job: Row) -> None:
         attempt = self.store.row("SELECT * FROM attempts WHERE job_id = ?", job["id"])
@@ -578,6 +567,7 @@ class Scheduler:
         stop_reason = None
         stop_flag = workspace / "stop"
         expired = job["lease_expiry"] <= self.store.now()
+        monitored_worker = self.running is not None
         if self.running is not None:
             expired = expired or time.monotonic_ns() >= self.running.deadline_ns
             reason = None
@@ -593,6 +583,7 @@ class Scheduler:
             stop_reason = self.running.stop_reason
             self.running = None
         with _workspace_lock(workspace) as lock:
+            expired = expired or job["lease_expiry"] <= self.store.now()
             if lock is None:
                 # The inherited lock identifies a live orphan without trusting a reusable PID.
                 if not stop_flag.exists() and (job["cancel_requested"] or self.stopping or expired):
@@ -601,29 +592,37 @@ class Scheduler:
                 return
             if stop_reason is None and stop_flag.exists():
                 stop_reason = stop_flag.read_text(encoding="ascii")
-            launched = (workspace / "input.json").exists()
+            has_output = (workspace / "completed.json").exists()
+            launched = has_output or (workspace / START_PROOF).exists()
+            if not launched and (workspace / "input.json").exists():
+                # Legacy packets cannot distinguish preparation from launch.
+                launched = None
             if job["cancel_requested"] or stop_reason == "cancelled":
                 self._record_exit(attempt, job, "cancelled", "cancelled", launched=launched)
                 return
             expired = expired or stop_reason == "timeout"
-            if (workspace / "completed.json").exists():
+            if has_output:
                 try:
                     on_time = self._completed_in_time(attempt, job, workspace, expired)
                     output = self._persist_output(attempt, job, workspace) if on_time else None
                 except (OSError, ValueError):
-                    self._record_exit(attempt, job, "failed", "invalid_output")
+                    self._record_exit(attempt, job, "failed", "invalid_output", launched=True)
                     return
                 if output is not None:
                     self._complete(attempt, job, output)
                     return
-            if expired:
+            if expired or job["lease_expiry"] <= self.store.now():
                 self._record_exit(attempt, job, "timed_out", "timeout", launched=launched)
-            elif launched:
-                self._record_exit(attempt, job, "failed", "interrupted_or_invalid_output")
+            elif launched is not False:
+                self._record_exit(
+                    attempt, job, "failed", "interrupted_or_invalid_output", launched=launched
+                )
             elif self.stopping:
                 self._record_exit(
                     attempt, job, "cancelled", "shutdown_before_launch", launched=False
                 )
+            elif monitored_worker:
+                self._record_exit(attempt, job, "failed", "launch_failed", launched=False)
             else:
                 self._launch_claimed(attempt, job["id"], workspace, lock)
 

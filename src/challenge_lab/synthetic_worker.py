@@ -12,6 +12,8 @@ from .artifacts import atomic_file
 from .control import utc_text
 
 SOURCE_FORMAT = "challenge-lab-synthetic-v1"
+PREPARED_INPUT = "prepared-input.json"
+START_PROOF = "started"
 COMPLETION_PROOF = "completed-at"
 
 
@@ -20,12 +22,14 @@ def main() -> int:
     lock_fd = int(sys.argv[2])
     try:
         # Keep the inherited lease lock open until no more output can be written.
-        packet = load_json((workspace / "input.json").read_bytes())
+        packet = load_json((workspace / PREPARED_INPUT).read_bytes())
         deadline_ns = packet["deadline_ns"]
         remaining_ns = deadline_ns - time.monotonic_ns()
-        if remaining_ns <= 0:
+        if remaining_ns <= 0 or (workspace / "stop").exists():
             return 1
         signal.setitimer(signal.ITIMER_REAL, remaining_ns / 1_000_000_000)
+        # Recovery can resume a prepared packet until the worker durably starts it.
+        atomic_file(workspace / START_PROOF, b"")
         parameters = packet["parameters"]
         delay_ms = parameters.get("delay_ms", 0)
         require_integer(delay_ms, "delay_ms", 0, 3_600_000)
