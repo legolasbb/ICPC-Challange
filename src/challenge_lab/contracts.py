@@ -91,7 +91,13 @@ class JobPacket:
 
     def to_json(self) -> bytes:
         values = asdict(self)
-        values["deadline"] = self.deadline.isoformat().removesuffix("+00:00") + "Z"
+        deadline = self.deadline.isoformat().removesuffix("+00:00")
+        if self.deadline.microsecond:
+            deadline = deadline.rstrip("0")
+        values["deadline"] = deadline + "Z"
+        for field in ("evidence_hashes", "allowed_paths"):
+            if not values[field]:
+                del values[field]
         return dump_json(values)
 
     @classmethod
@@ -117,10 +123,7 @@ class JobPacket:
         values["deadline"] = _read_time(values["deadline"])
         values["evidence_hashes"] = read_array(values.get("evidence_hashes", []), "evidence_hashes")
         values["allowed_paths"] = read_array(values.get("allowed_paths", []), "allowed_paths")
-        packet = cls(**values)
-        # Check the emitted size after filling defaults and normalizing the deadline.
-        packet.to_json()
-        return packet
+        return cls(**values)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -220,10 +223,15 @@ class JobResult:
 
     def to_json(self) -> bytes:
         values = asdict(self)
+        for field in ("evidence_hashes", "uncertainties", "artifact_paths"):
+            if not values[field]:
+                del values[field]
         if isinstance(self.follow_up, AnalystRequest):
             values["follow_up"]["action"] = "request_analyst"
-        if isinstance(self.follow_up, DelegationRequest):
+        elif isinstance(self.follow_up, DelegationRequest):
             values["follow_up"]["action"] = "request_hydrogen"
+        else:
+            del values["follow_up"]
         return dump_json(values)
 
     @classmethod
@@ -242,7 +250,6 @@ class JobResult:
         values["follow_up"] = _read_follow_up(values.get("follow_up"))
         result = cls(**values)
         result.validate_for(job)
-        result.to_json()  # Check the emitted size after filling defaults.
         return result
 
 

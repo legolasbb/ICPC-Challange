@@ -111,13 +111,59 @@ class ContractTests(unittest.TestCase):
         with self.assertRaisesRegex(ContractError, "message exceeds"):
             JobResult.from_json(message + b" ", self.packet)
 
-        del result["artifact_paths"]
-        sparse = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        result["summary"] += "x" * (MAX_MESSAGE_BYTES - len(sparse))
-        message = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        self.assertEqual(len(message), MAX_MESSAGE_BYTES)
-        with self.assertRaisesRegex(ContractError, "message exceeds"):
-            JobResult.from_json(message, self.packet)
+    def test_sparse_result_at_byte_limit(self) -> None:
+        result = {
+            "version": self.result.version,
+            "job_id": self.result.job_id,
+            "parent_hash": self.result.parent_hash,
+            "status": self.result.status,
+            "summary": self.result.summary,
+            "uncertainties": [f"{index} {'🚀' * 508}" for index in range(31)],
+        }
+        base = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        for size in (MAX_MESSAGE_BYTES - 1, MAX_MESSAGE_BYTES):
+            with self.subTest(size=size):
+                result["summary"] = self.result.summary + "x" * (size - len(base))
+                message = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode(
+                    "utf-8"
+                )
+                self.assertEqual(len(message), size)
+                decoded = JobResult.from_json(message, self.packet)
+                self.assertEqual(decoded.evidence_hashes, ())
+                self.assertEqual(decoded.artifact_paths, ())
+                self.assertIsNone(decoded.follow_up)
+                serialized = decoded.to_json()
+                self.assertEqual(len(serialized), size)
+                self.assertEqual(JobResult.from_json(serialized, self.packet), decoded)
+                extra = MAX_MESSAGE_BYTES + 1 - size
+                with self.assertRaisesRegex(ContractError, "message exceeds"):
+                    JobResult.from_json(message + b" " * extra, self.packet)
+                with self.assertRaisesRegex(ContractError, "message exceeds"):
+                    replace(decoded, summary=decoded.summary + "x" * extra).to_json()
+
+    def test_packet_with_short_fraction_at_byte_limit(self) -> None:
+        packet = json.loads(self.packet.to_json())
+        packet["deadline"] = "2026-01-02T03:04:05.1Z"
+        packet["allowed_paths"] = [f"src/{index:02}/{'🚀' * 233}" for index in range(64)]
+        base = json.dumps(packet, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        for size in (MAX_MESSAGE_BYTES - 1, MAX_MESSAGE_BYTES):
+            with self.subTest(size=size):
+                padding = size - len(base)
+                packet["task"] = self.packet.task + "🚀" * (padding // 4) + "x" * (padding % 4)
+                message = json.dumps(packet, ensure_ascii=False, separators=(",", ":")).encode(
+                    "utf-8"
+                )
+                self.assertEqual(len(message), size)
+                decoded = JobPacket.from_json(message)
+                self.assertEqual(decoded.deadline, self.deadline.replace(microsecond=100_000))
+                serialized = decoded.to_json()
+                self.assertEqual(len(serialized), size)
+                self.assertEqual(JobPacket.from_json(serialized), decoded)
+                extra = MAX_MESSAGE_BYTES + 1 - size
+                with self.assertRaisesRegex(ContractError, "message exceeds"):
+                    JobPacket.from_json(message + b" " * extra)
+                with self.assertRaisesRegex(ContractError, "message exceeds"):
+                    replace(decoded, task=decoded.task + "x" * extra).to_json()
 
     def test_rejects_lone_surrogates(self) -> None:
         packet = json.loads(self.packet.to_json())
