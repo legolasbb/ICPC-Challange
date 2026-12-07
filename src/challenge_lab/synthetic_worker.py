@@ -4,12 +4,15 @@ import os
 import signal
 import sys
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 from ._wire import check_fields, dump_json, load_json, require_integer
 from .artifacts import atomic_file
+from .control import utc_text
 
 SOURCE_FORMAT = "challenge-lab-synthetic-v1"
+COMPLETION_PROOF = "completed-at"
 
 
 def main() -> int:
@@ -18,7 +21,11 @@ def main() -> int:
     try:
         # Keep the inherited lease lock open until no more output can be written.
         packet = load_json((workspace / "input.json").read_bytes())
-        signal.alarm(packet["timeout_seconds"] + 1)
+        deadline_ns = packet["deadline_ns"]
+        remaining_ns = deadline_ns - time.monotonic_ns()
+        if remaining_ns <= 0:
+            return 1
+        signal.setitimer(signal.ITIMER_REAL, remaining_ns / 1_000_000_000)
         parameters = packet["parameters"]
         delay_ms = parameters.get("delay_ms", 0)
         require_integer(delay_ms, "delay_ms", 0, 3_600_000)
@@ -44,6 +51,11 @@ def main() -> int:
         if len(result) > packet["output_limit"]:
             return 1
         atomic_file(workspace / "completed.json", result)
+        # Attest only after the result and its directory entry are durable.
+        completed_at = utc_text(datetime.now(UTC))
+        if completed_at >= packet["lease_expiry"] or time.monotonic_ns() >= deadline_ns:
+            return 1
+        atomic_file(workspace / COMPLETION_PROOF, completed_at.encode("ascii"))
     finally:
         # Do not unlock explicitly because the parent may still be closing its duplicate.
         os.close(lock_fd)

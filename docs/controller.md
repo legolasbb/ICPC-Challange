@@ -45,6 +45,10 @@ Synthetic campaigns use a fixed subprocess with bounded time and output, stable
 scoring, and no provider calls. The executor recognizes `score`, `delay_ms`
 and `fail` as synthetic parameter inputs. Provider, scoring and runner
 integration must establish verified availability before live dispatch.
+`update_limits` rejects changes to worker CPU and memory values until an
+executor can enforce them. The synthetic executor uses one fixed worker
+process at a time. Newly launched jobs use current trial, wall-time, and output
+limits within the bounds of their approved work.
 Benchmark-only requires prior authorization for each local job and prevents
 provider work even when its proposal has been approved.
 
@@ -94,7 +98,10 @@ authenticated session. The operator CLI identity comes from its kernel UID.
 On restart the controller opens the same state directory under an exclusive
 supervisor lock. A lease inherited by an active synthetic worker prevents
 another dispatch until that worker finishes. Verified results can be committed
-from the durable workspace after a controller crash. A staged source artifact
+from the durable workspace after a controller crash. The worker records completion
+only after making its output durable within the lease, so an on-time result can
+still be committed after expiry. A claim without a launch packet is checked
+against current dispatch rules and budget before it can start. A staged source artifact
 becomes a candidate only when its trial and promotion decision commit together.
 Provider attempts with ambiguous usage remain blocked for reconciliation.
 

@@ -148,7 +148,7 @@ class ControllerSocketTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(row["actor"], "dashboard:authenticated-owner")
 
-    async def test_disconnect_and_slow_reader_do_not_delay_dispatch_or_replay(self):
+    async def test_disconnect_and_slow_request_do_not_delay_dispatch_or_replay(self):
         _, slow_writer = await self.connect()
         slow_writer.write(b'{"version":')
         try:
@@ -205,6 +205,61 @@ class ControllerSocketTests(unittest.IsolatedAsyncioTestCase):
         finally:
             slow_writer.close()
             await slow_writer.wait_closed()
+
+    async def test_backpressured_response_does_not_delay_dispatch(self):
+        for index in range(20):
+            await self.command("add_note", {"text": f"{index}: " + "x" * 1990})
+        await self.command(
+            "enqueue_experiment",
+            {
+                "parent_hash": self.baseline,
+                "family_id": "parameters",
+                "hypothesis": "advance while a response is backed up",
+                "configuration": {"parameters": {"score": 19}},
+            },
+        )
+        client, server = socket.socketpair()
+        with client:
+            client.setblocking(False)
+            client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1024)
+            reader, writer = await asyncio.open_unix_connection(sock=server)
+            writer.transport.set_write_buffer_limits(high=1024)
+            task = asyncio.create_task(self.endpoint._client(reader, writer))
+            self.addAsyncCleanup(self.close_connection, writer, task)
+            request_id = uuid4().hex
+            await asyncio.get_running_loop().sock_sendall(
+                client,
+                dump_json(
+                    {
+                        "version": 1,
+                        "request_id": request_id,
+                        "deadline": utc_text(self.store.clock.now() + timedelta(seconds=5)),
+                        "operation": "page",
+                        "campaign_id": "toy",
+                        "collection": "notes",
+                    }
+                )
+                + b"\n",
+            )
+            async with asyncio.timeout(3):
+                while writer.transport.get_write_buffer_size() <= 1024:
+                    await asyncio.sleep(0.01)
+                await self.command("set_mode", {"mode": "autonomous"})
+                while (await self.call("snapshot"))["score_provenance"]["raw_score"] != 19:
+                    await asyncio.sleep(0.02)
+            self.assertFalse(task.done())
+            self.assertGreater(writer.transport.get_write_buffer_size(), 1024)
+            loop = asyncio.get_running_loop()
+            response = bytearray()
+            async with asyncio.timeout(3):
+                while not response.endswith(b"\n"):
+                    chunk = await loop.sock_recv(client, MAX_MESSAGE_BYTES)
+                    self.assertTrue(chunk, "response ended without a newline")
+                    response.extend(chunk)
+            page = json.loads(response)
+            self.assertEqual(page["request_id"], request_id)
+            self.assertEqual(len(page["result"]["items"]), 20)
 
     async def test_bounded_frames_reject_oversize_unknown_fields_and_versions(self):
         reader, writer = await self.connect()

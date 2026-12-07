@@ -7,7 +7,7 @@ from typing import Any
 from uuid import uuid4
 
 from .contracts import Role
-from .control import Action, ControlError, utc_text
+from .control import Action, ControlError, unsupported_worker_limits, utc_text
 from .store import Row, Store, digest, json_text
 
 MAINTENANCE_FAMILY = "controller:maintenance"
@@ -404,6 +404,10 @@ def apply_action(store: Store, campaign: Row, command: Row) -> dict:
         case Action.UPDATE_LIMITS | Action.SET_MODEL:
             limits, models = store.config(campaign_id)
             if command["action"] == Action.UPDATE_LIMITS:
+                if unsupported_worker_limits(data):
+                    raise ControlError(
+                        "worker_limit_unsupported", "no executor can enforce worker CPU or RAM caps"
+                    )
                 limits.update(data)
                 if limits["reserve_calls"] > limits["max_calls"]:
                     raise ControlError("invalid_limits", "reserve exceeds the total call limit")

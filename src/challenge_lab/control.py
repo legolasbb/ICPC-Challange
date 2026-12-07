@@ -70,6 +70,13 @@ DEFAULT_LIMITS = {
 }
 
 
+def unsupported_worker_limits(limits: dict[str, int]) -> bool:
+    return any(
+        limits.get(key, DEFAULT_LIMITS[key]) != DEFAULT_LIMITS[key]
+        for key in ("worker_cpu_millicores", "worker_memory_mib")
+    )
+
+
 class ControlError(ValueError):
     def __init__(self, code: str, message: str, *, current_revision: int | None = None):
         super().__init__(message)

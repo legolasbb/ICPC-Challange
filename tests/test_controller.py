@@ -4,15 +4,16 @@ import sys
 import tempfile
 import time
 import unittest
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
 from challenge_lab.actions import apply_pending
+from challenge_lab.clock import FixedClock
 from challenge_lab.contracts import Role
 from challenge_lab.control import Command, ControlError
 from challenge_lab.read_model import page, snapshot
-from challenge_lab.scheduler import Scheduler
+from challenge_lab.scheduler import Scheduler, _workspace_lock
 from challenge_lab.store import Store, digest, json_text
 from challenge_lab.synthetic_worker import SOURCE_FORMAT
 
@@ -226,14 +227,65 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(process.returncode, exit_code, process.stderr)
 
     def test_restart_after_claim_recovers_same_attempt_before_launch(self):
-        job_id = self.enqueue("recover claim", parameters={"score": 11})
+        job_id = self.enqueue("recover claim", timeout_seconds=5, parameters={"score": 11})
+        self.approve(job_id)
         self.apply("set_mode", {"mode": "autonomous"})
         self.crash_supervisor("assert scheduler._claim() is not None\nos._exit(71)", 71)
         attempt = self.store.row("SELECT * FROM attempts WHERE job_id = ?", job_id)
         self.assertEqual(self.job(job_id)["state"], "running")
+        self.apply("set_mode", {"mode": "benchmark_only"})
+        self.apply(
+            "update_limits",
+            {
+                "max_trials": 1,
+                "max_wall_seconds": 4,
+                "job_timeout_seconds": 4,
+                "max_output_bytes": 384,
+            },
+        )
         self.wait_until(lambda: self.job(job_id)["state"] == "completed")
-        self.assertEqual(self.store.row("SELECT id FROM attempts")[0], attempt["id"])
-        self.assertEqual(self.store.row("SELECT count(*) FROM attempts")[0], 1)
+        (recovered,) = self.store.db.execute("SELECT * FROM attempts").fetchall()
+        self.assertEqual(recovered["id"], attempt["id"])
+        self.assertEqual(recovered["timeout_seconds"], 4)
+        self.assertEqual(recovered["reserved_wall_seconds"], 4)
+        self.assertEqual(recovered["output_limit"], 384)
+
+    def test_restart_rechecks_pending_modes_before_launching_unapproved_claims(self):
+        for mode in ("manual", "supervised", "benchmark_only"):
+            with self.subTest(mode=mode):
+                job_id = self.enqueue(f"unapproved after transition to {mode}")
+                self.apply("set_mode", {"mode": "autonomous"})
+                self.crash_supervisor("assert scheduler._claim() is not None\nos._exit(71)", 71)
+                command = self.command("set_mode", {"mode": mode})
+                self.assertEqual(self.receive(command)["state"], "accepted")
+                self.scheduler.tick()
+                job = self.job(job_id)
+                self.assertEqual((job["state"], job["reason"]), ("failed", "approval_required"))
+                self.assertIsNone(self.scheduler.running)
+                attempt = self.store.row("SELECT * FROM attempts WHERE job_id = ?", job_id)
+                self.assertFalse(
+                    (self.store.workspaces / attempt["workspace"] / "input.json").exists()
+                )
+                self.assertEqual(attempt["usage_status"], "not_launched")
+        self.assertEqual(self.scheduler.usage("toy")["trials"], 0)
+        self.assertEqual(self.store.campaign("toy")["incumbent"], self.baseline)
+
+    def test_restart_rechecks_lower_campaign_budgets_before_launch(self):
+        for limits, reason in (
+            ({"max_trials": 0}, "trial_budget_exhausted"),
+            ({"max_trials": 1, "max_wall_seconds": 1}, "time_budget_exhausted"),
+        ):
+            with self.subTest(reason=reason):
+                self.apply("update_limits", {"max_trials": 1})
+                job_id = self.enqueue(reason, timeout_seconds=3)
+                self.apply("set_mode", {"mode": "autonomous"})
+                self.crash_supervisor("assert scheduler._claim() is not None\nos._exit(71)", 71)
+                self.apply("update_limits", limits)
+                self.scheduler.tick()
+                job = self.job(job_id)
+                self.assertEqual((job["state"], job["reason"]), ("failed", reason))
+                self.assertIsNone(self.scheduler.running)
+        self.assertEqual(self.scheduler.usage("toy")["reserved_wall_seconds"], 0)
 
     def test_restart_does_not_duplicate_a_live_orphan(self):
         job_id = self.enqueue("recover orphan", parameters={"delay_ms": 400, "score": 13})
@@ -247,6 +299,37 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(
             snapshot(self.store, self.scheduler, "toy")["score_provenance"]["raw_score"], 13
         )
+
+    def test_restart_after_worker_exits_rejects_late_work_and_recovers_on_time_results(self):
+        for delay_ms, expected in ((1400, "timed_out"), (0, "completed")):
+            with self.subTest(delay_ms=delay_ms):
+                job_id = self.enqueue(
+                    f"work without a supervisor during lease, delay {delay_ms}",
+                    timeout_seconds=1,
+                    parameters={"delay_ms": delay_ms, "score": 11},
+                )
+                self.apply("set_mode", {"mode": "autonomous"})
+                self.crash_supervisor(
+                    "scheduler.tick()\nassert scheduler.running is not None\nos._exit(72)",
+                    72,
+                )
+                attempt = self.store.row("SELECT * FROM attempts WHERE job_id = ?", job_id)
+                workspace = self.store.workspaces / attempt["workspace"]
+
+                def orphan_exited():
+                    with _workspace_lock(workspace) as lock:
+                        return lock is not None
+
+                self.wait_until(orphan_exited, tick=False)
+                lease_end = datetime.fromisoformat(self.job(job_id)["lease_expiry"])
+                self.store.clock = FixedClock(max(lease_end, self.store.clock.now()))
+                self.scheduler.tick()
+                self.assertEqual(self.job(job_id)["state"], expected)
+                score = snapshot(self.store, self.scheduler, "toy")["score_provenance"]["raw_score"]
+                self.assertEqual(score, 0 if delay_ms else 11)
+                self.assertEqual(
+                    self.store.row("SELECT count(*) FROM trials")[0], int(not delay_ms)
+                )
 
     def test_restart_after_artifact_persistence_and_atomic_promotion(self):
         job_id = self.enqueue("recover artifact", parameters={"score": 11})
@@ -382,6 +465,40 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(self.store.row("SELECT count(*) FROM candidates")[0], 2)
         export = self.apply("export_best", {"candidate_hash": winner})
         self.assertEqual(export["source_hash"], winner)
+
+    def test_worker_limit_changes_reject_caps_the_executor_cannot_apply(self):
+        current = self.store.campaign("toy")
+        limits = self.store.config("toy")[0]
+        for cap in ("worker_cpu_millicores", "worker_memory_mib"):
+            with self.subTest(cap=cap):
+                self.apply(
+                    "update_limits",
+                    {cap: 1, "max_trials": 2},
+                    state="rejected",
+                    reason="worker_limit_unsupported",
+                )
+                self.assertEqual(self.store.campaign("toy")["revision"], current["revision"])
+                self.assertEqual(self.store.config("toy")[0], limits)
+
+    def test_preexisting_unsupported_worker_limits_block_until_restored(self):
+        job_id = self.enqueue("do not start under an unsupported cap")
+        self.apply("set_mode", {"mode": "autonomous"})
+        limits, models = self.store.config("toy")
+        default_memory = limits["worker_memory_mib"]
+        limits["worker_memory_mib"] = 1
+        revision = self.store.campaign("toy")["revision"] + 1
+        with self.store.write():
+            self.store.save_config("toy", revision, limits, models)
+            self.store.db.execute("UPDATE campaigns SET revision = ? WHERE id = 'toy'", (revision,))
+        self.reopen()
+        self.scheduler.tick()
+        self.assertEqual(self.job(job_id)["state"], "queued")
+        self.assertEqual(
+            snapshot(self.store, self.scheduler, "toy")["blocking_reason"],
+            "worker_limit_unsupported",
+        )
+        self.apply("update_limits", {"worker_memory_mib": default_memory})
+        self.wait_until(lambda: self.job(job_id)["state"] == "completed")
 
     def test_confirmed_immediate_instruction_cancels_the_active_worker(self):
         job_id = self.enqueue("running", parameters={"delay_ms": 3000})

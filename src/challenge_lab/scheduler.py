@@ -18,13 +18,19 @@ from uuid import uuid4
 from ._wire import check_fields, load_json, require_integer
 from .actions import MAINTENANCE_FAMILY, add_job, apply_pending, set_job_cancelled
 from .artifacts import atomic_file, sync_directory
-from .contracts import CampaignMode, Role
-from .control import ControlError, utc_text
+from .contracts import CampaignMode, Role, _read_time
+from .control import ControlError, unsupported_worker_limits, utc_text
 from .store import Row, Store, digest, json_text
-from .synthetic_worker import SOURCE_FORMAT
+from .synthetic_worker import COMPLETION_PROOF, SOURCE_FORMAT
 
 PROVIDER_KINDS = {"provider", "review"}
 SYNTHETIC_KINDS = {"local", "restore", "compare"}
+JOB_GATE_QUERY = (
+    "SELECT jobs.*, families.enabled, families.established, approvals.state AS "
+    "approval_state, approvals.bound_scope FROM jobs JOIN families ON "
+    "families.campaign_id = jobs.campaign_id AND families.id = jobs.family_id "
+    "JOIN approvals ON approvals.job_id = jobs.id "
+)
 BLOCK_RECOVERY = {
     "paused": "Choose a mode explicitly to begin dispatch.",
     "draining": "Choose a mode explicitly once active work finishes.",
@@ -35,6 +41,7 @@ BLOCK_RECOVERY = {
     "host_metrics_unavailable": "Restore host resource monitoring.",
     "evaluator_unavailable": "Configure a verified evaluator and isolated runner.",
     "runner_unavailable": "Configure a verified isolated provider runner.",
+    "worker_limit_unsupported": "Restore the default CPU and memory settings.",
     "provider_cooldown": "Wait for the recorded quota reset.",
     "provider_reset_unknown": "Reconcile provider quota with the operator.",
     "provider_auth_missing": "Verify entitlement and authenticate the provider.",
@@ -68,7 +75,7 @@ def host_metrics(root: Path) -> dict[str, int | float | None]:
 class Running:
     attempt_id: str
     process: subprocess.Popen
-    expires_at: float
+    deadline_ns: int
     stop_reason: str | None = None
     kill_at: float | None = None
 
@@ -154,32 +161,33 @@ class Scheduler:
             return "call_budget_exhausted"
         return "runner_unavailable"
 
-    def usage(self, campaign_id: str) -> Row:
+    def usage(self, campaign_id: str, *, excluding_attempt: str | None = None) -> Row:
         return self.store.row(
             "SELECT count(*) FILTER (WHERE jobs.kind IN ('local', 'restore', 'compare')) AS trials,"
-            " count(*) FILTER (WHERE jobs.kind IN ('provider', 'review')"
-            " AND attempts.usage_status != 'not_launched') AS calls,"
+            " count(*) FILTER (WHERE jobs.kind IN ('provider', 'review')) AS calls,"
             " coalesce(sum(reserved_wall_seconds), 0) AS reserved_wall_seconds"
-            " FROM attempts JOIN jobs ON jobs.id = attempts.job_id WHERE jobs.campaign_id = ?",
+            " FROM attempts JOIN jobs ON jobs.id = attempts.job_id WHERE jobs.campaign_id = ?"
+            " AND attempts.usage_status != 'not_launched' AND attempts.id IS NOT ?",
             campaign_id,
+            excluding_attempt,
         )
 
-    def _job_block(self, job: Row, campaign: Row, limits: dict, usage: Row) -> str | None:
+    def _job_block(
+        self, job: Row, campaign: Row, limits: dict, usage: Row, timeout: int
+    ) -> str | None:
         if not job["enabled"]:
             return "family_disabled"
-        if campaign["mode"] == CampaignMode.MANUAL and job["approval_state"] != "approved":
-            return "approval_required"
-        if (
-            campaign["mode"] == CampaignMode.SUPERVISED
-            and (not job["established"] or job["kind"] in PROVIDER_KINDS)
-            and job["approval_state"] != "approved"
-        ):
-            return "approval_required"
-        if (
-            campaign["mode"] == CampaignMode.BENCHMARK_ONLY
-            and job["kind"] in SYNTHETIC_KINDS
-            and job["approval_state"] != "approved"
-        ):
+        mode = campaign["mode"]
+        needs_approval = (
+            mode == CampaignMode.MANUAL
+            or (
+                mode == CampaignMode.SUPERVISED
+                and (not job["established"] or job["kind"] in PROVIDER_KINDS)
+            )
+            or (mode == CampaignMode.BENCHMARK_ONLY and job["kind"] in SYNTHETIC_KINDS)
+        )
+        # A consumed approval belongs to this job's unique persisted attempt.
+        if needs_approval and job["approval_state"] not in {"approved", "consumed"}:
             return "approval_required"
         scope = json.loads(job["bound_scope"])
         if scope["evaluation_hash"] != campaign["evaluation_hash"]:
@@ -188,19 +196,17 @@ class Scheduler:
             return self._provider_block(campaign, limits, usage)
         if not campaign["synthetic"] or job["kind"] not in SYNTHETIC_KINDS:
             return "evaluator_unavailable"
+        if unsupported_worker_limits(limits):
+            return "worker_limit_unsupported"
         if usage["trials"] >= limits["max_trials"]:
             return "trial_budget_exhausted"
-        timeout = min(scope["timeout_seconds"], limits["job_timeout_seconds"])
         if usage["reserved_wall_seconds"] + timeout > limits["max_wall_seconds"]:
             return "time_budget_exhausted"
         return None
 
     def _queued(self, campaign_id: str):
         return self.store.db.execute(
-            "SELECT jobs.*, families.enabled, families.established, approvals.state AS "
-            "approval_state, approvals.bound_scope FROM jobs JOIN families ON "
-            "families.campaign_id = jobs.campaign_id AND families.id = jobs.family_id "
-            "JOIN approvals ON approvals.job_id = jobs.id WHERE jobs.campaign_id = ? "
+            JOB_GATE_QUERY + "WHERE jobs.campaign_id = ? "
             "AND jobs.state = 'queued' ORDER BY jobs.priority DESC, jobs.sequence",
             (campaign_id,),
         )
@@ -213,7 +219,9 @@ class Scheduler:
         usage = self.usage(campaign["id"])
         first_block = None
         for job in self._queued(campaign["id"]):
-            blocked = self._job_block(job, campaign, limits, usage)
+            scope = json.loads(job["bound_scope"])
+            timeout = min(scope["timeout_seconds"], limits["job_timeout_seconds"])
+            blocked = self._job_block(job, campaign, limits, usage, timeout)
             if blocked is None:
                 return job, None
             if first_block is None:
@@ -238,7 +246,9 @@ class Scheduler:
         attempt_id = uuid4().hex
         limits, models = self.store.config(campaign["id"])
         scope = json.loads(job["bound_scope"])
-        remaining = datetime.fromisoformat(campaign["deadline"]) - self.store.clock.now()
+        now = self.store.clock.now()
+        campaign_deadline = datetime.fromisoformat(campaign["deadline"])
+        remaining = campaign_deadline - now
         timeout = min(
             scope["timeout_seconds"],
             limits["job_timeout_seconds"],
@@ -246,7 +256,7 @@ class Scheduler:
         )
         self.store.db.execute(
             "UPDATE jobs SET state = 'running', reason = NULL, lease_expiry = ? WHERE id = ?",
-            (utc_text(self.store.clock.now() + timedelta(seconds=timeout)), job["id"]),
+            (utc_text(min(campaign_deadline, now + timedelta(seconds=timeout))), job["id"]),
         )
         self.store.db.execute(
             "INSERT INTO attempts(id, job_id, number, workspace, started_at, usage_status, "
@@ -257,7 +267,7 @@ class Scheduler:
                 job["id"],
                 job["attempt_number"],
                 attempt_id,
-                self.store.now(),
+                utc_text(now),
                 campaign["evaluation_hash"],
                 models.get(job["role"]),
                 timeout,
@@ -270,10 +280,6 @@ class Scheduler:
             "ELSE 'superseded' END WHERE job_id = ?",
             (job["id"],),
         )
-        self.store.db.execute(
-            "UPDATE families SET established = 1 WHERE campaign_id = ? AND id = ?",
-            (campaign["id"], job["family_id"]),
-        )
         self.store.event(campaign["id"], "job_claimed", job_id=job["id"])
         return self.store.row("SELECT * FROM attempts WHERE id = ?", attempt_id)
 
@@ -284,15 +290,20 @@ class Scheduler:
         source = None
         if job["kind"] in {"restore", "compare"}:
             source = load_json(self.store.artifacts.read(configuration["candidate_hash"]))
+        remaining = datetime.fromisoformat(job["lease_expiry"]) - self.store.clock.now()
+        deadline_ns = time.monotonic_ns() + int(remaining.total_seconds() * 1_000_000_000)
         packet = {
             "attempt_id": attempt["id"],
             "input_hash": job["input_hash"],
-            "timeout_seconds": attempt["timeout_seconds"],
+            "lease_expiry": job["lease_expiry"],
+            "deadline_ns": deadline_ns,
             "output_limit": attempt["output_limit"],
             "parameters": configuration.get("configuration", {}).get("parameters", {}),
             "source": source,
         }
         atomic_file(workspace / "input.json", json_text(packet).encode())
+        if time.monotonic_ns() >= deadline_ns:
+            raise TimeoutError("lease expired before launch")
         process = subprocess.Popen(
             [
                 sys.executable,
@@ -310,11 +321,19 @@ class Scheduler:
             start_new_session=True,
             pass_fds=(lock,),
         )
-        self.running = Running(
-            attempt["id"], process, time.monotonic() + attempt["timeout_seconds"]
+        self.running = Running(attempt["id"], process, deadline_ns)
+        with self.store.write():
+            self._establish_family(job)
+
+    def _establish_family(self, job: Row) -> None:
+        self.store.db.execute(
+            "UPDATE families SET established = 1 WHERE campaign_id = ? AND id = ?",
+            (job["campaign_id"], job["family_id"]),
         )
 
-    def _record_exit(self, attempt: Row, job: Row, state: str, reason: str) -> None:
+    def _record_exit(
+        self, attempt: Row, job: Row, state: str, reason: str, *, launched: bool = True
+    ) -> None:
         with self.store.write():
             if state == "cancelled":
                 set_job_cancelled(self.store, job)
@@ -327,8 +346,14 @@ class Scheduler:
                     job["campaign_id"], "job_" + state, reason=reason, job_id=job["id"]
                 )
             self.store.db.execute(
-                "UPDATE attempts SET finished_at = ?, exit_class = ? WHERE id = ?",
-                (self.store.now(), reason, attempt["id"]),
+                "UPDATE attempts SET finished_at = ?, exit_class = ?, usage_status = ? "
+                "WHERE id = ?",
+                (
+                    self.store.now(),
+                    reason,
+                    attempt["usage_status"] if launched else "not_launched",
+                    attempt["id"],
+                ),
             )
 
     def _persist_output(self, attempt: Row, job: Row, workspace: Path) -> tuple[str, bytes, int]:
@@ -358,6 +383,7 @@ class Scheduler:
         campaign_id = job["campaign_id"]
         with self.store.write():
             campaign = self.store.campaign(campaign_id)
+            self._establish_family(job)
             self.store.register_artifact(source_hash, len(source))
             matches_evaluation = attempt["evaluation_hash"] == campaign["evaluation_hash"]
             self.store.db.execute(
@@ -462,6 +488,77 @@ class Scheduler:
     def active_job(self) -> Row | None:
         return self.store.row("SELECT * FROM jobs WHERE state IN ('running', 'reconciling')")
 
+    def _launch_claimed(self, attempt: Row, job_id: str, workspace: Path, lock: int) -> None:
+        job = self.store.row(JOB_GATE_QUERY + "WHERE jobs.id = ?", job_id)
+        campaign_id = job["campaign_id"]
+        campaign = self.store.campaign(campaign_id)
+        limits, models = self.store.config(campaign_id)
+        timeout = min(attempt["timeout_seconds"], limits["job_timeout_seconds"])
+        shortened_expiry = datetime.fromisoformat(attempt["started_at"]) + timedelta(
+            seconds=timeout
+        )
+        expiry = min(job["lease_expiry"], campaign["deadline"], utc_text(shortened_expiry))
+        if expiry <= self.store.now():
+            self._record_exit(attempt, job, "timed_out", "timeout", launched=False)
+            return
+        if job["established"] and not self.store.row(
+            "SELECT 1 FROM jobs JOIN attempts ON attempts.job_id = jobs.id "
+            "WHERE jobs.campaign_id = ? AND jobs.family_id = ? AND attempts.id != ? "
+            "AND attempts.usage_status != 'not_launched' LIMIT 1",
+            campaign_id,
+            job["family_id"],
+            attempt["id"],
+        ):
+            # Older controllers marked a family's first claim established before launch.
+            with self.store.write():
+                self.store.db.execute(
+                    "UPDATE families SET established = 0 WHERE campaign_id = ? AND id = ?",
+                    (campaign_id, job["family_id"]),
+                )
+                job = self.store.row(JOB_GATE_QUERY + "WHERE jobs.id = ?", job_id)
+        blocked = self.campaign_block(campaign)
+        if blocked is None and campaign["evaluation_hash"] != attempt["evaluation_hash"]:
+            blocked = "approval_scope_changed"
+        if blocked is None:
+            usage = self.usage(campaign_id, excluding_attempt=attempt["id"])
+            blocked = self._job_block(job, campaign, limits, usage, timeout)
+        if blocked is not None:
+            self._record_exit(attempt, job, "failed", blocked, launched=False)
+            return
+        with self.store.write():
+            self.store.db.execute("UPDATE jobs SET lease_expiry = ? WHERE id = ?", (expiry, job_id))
+            self.store.db.execute(
+                "UPDATE attempts SET reserved_wall_seconds = ?, timeout_seconds = ?, "
+                "output_limit = ?, model_id = ? WHERE id = ?",
+                (
+                    timeout,
+                    timeout,
+                    min(attempt["output_limit"], limits["max_output_bytes"]),
+                    models.get(job["role"]),
+                    attempt["id"],
+                ),
+            )
+        job = self.store.row("SELECT * FROM jobs WHERE id = ?", job_id)
+        attempt = self.store.row("SELECT * FROM attempts WHERE id = ?", attempt["id"])
+        try:
+            self._launch(attempt, job, workspace, lock)
+        except TimeoutError:
+            self._record_exit(attempt, job, "timed_out", "timeout", launched=False)
+        except (OSError, ValueError):
+            self._record_exit(attempt, job, "failed", "launch_failed", launched=False)
+
+    def _completed_in_time(self, attempt: Row, job: Row, workspace: Path, expired: bool) -> bool:
+        proof = workspace / COMPLETION_PROOF
+        if proof.exists():
+            with proof.open("rb") as file:
+                completed_at = utc_text(_read_time(file.read(64).decode("ascii")))
+            return attempt["started_at"] <= completed_at < job["lease_expiry"]
+        if expired:
+            return False
+        # A legacy result can only be verified while its lease is still open.
+        with (workspace / "input.json").open("rb") as file:
+            return "deadline_ns" not in load_json(file.read())
+
     def _recover_or_monitor(self, job: Row) -> None:
         attempt = self.store.row("SELECT * FROM attempts WHERE job_id = ?", job["id"])
         paid = job["kind"] in PROVIDER_KINDS or attempt["usage_status"] != "local"
@@ -482,12 +579,11 @@ class Scheduler:
         stop_flag = workspace / "stop"
         expired = job["lease_expiry"] <= self.store.now()
         if self.running is not None:
+            expired = expired or time.monotonic_ns() >= self.running.deadline_ns
             reason = None
             if self.stopping or job["cancel_requested"]:
                 reason = "cancelled"
-            elif (
-                time.monotonic() >= self.running.expires_at and self.running.process.poll() is None
-            ):
+            elif expired and self.running.process.poll() is None:
                 reason = "timeout"
             if reason is not None and self.running.stop_reason is None:
                 atomic_file(stop_flag, reason.encode("ascii"))
@@ -505,44 +601,31 @@ class Scheduler:
                 return
             if stop_reason is None and stop_flag.exists():
                 stop_reason = stop_flag.read_text(encoding="ascii")
+            launched = (workspace / "input.json").exists()
             if job["cancel_requested"] or stop_reason == "cancelled":
-                self._record_exit(attempt, job, "cancelled", "cancelled")
-            elif stop_reason == "timeout":
-                self._record_exit(attempt, job, "timed_out", "timeout")
-            elif (workspace / "completed.json").exists():
+                self._record_exit(attempt, job, "cancelled", "cancelled", launched=launched)
+                return
+            expired = expired or stop_reason == "timeout"
+            if (workspace / "completed.json").exists():
                 try:
-                    output = self._persist_output(attempt, job, workspace)
+                    on_time = self._completed_in_time(attempt, job, workspace, expired)
+                    output = self._persist_output(attempt, job, workspace) if on_time else None
                 except (OSError, ValueError):
                     self._record_exit(attempt, job, "failed", "invalid_output")
-                else:
-                    self._complete(attempt, job, output)
-            elif (workspace / "input.json").exists():
-                if expired:
-                    self._record_exit(attempt, job, "timed_out", "timeout")
-                else:
-                    self._record_exit(attempt, job, "failed", "interrupted_or_invalid_output")
-            elif self.stopping:
-                self._record_exit(attempt, job, "cancelled", "shutdown_before_launch")
-            else:
-                campaign = self.store.campaign(job["campaign_id"])
-                family = self.store.row(
-                    "SELECT enabled FROM families WHERE campaign_id = ? AND id = ?",
-                    job["campaign_id"],
-                    job["family_id"],
-                )
-                if (
-                    self.campaign_block(campaign)
-                    or expired
-                    or not family["enabled"]
-                    or campaign["evaluation_hash"] != attempt["evaluation_hash"]
-                    or not campaign["synthetic"]
-                ):
-                    self._record_exit(attempt, job, "failed", "launch_gate_changed")
                     return
-                try:
-                    self._launch(attempt, job, workspace, lock)
-                except (OSError, ValueError):
-                    self._record_exit(attempt, job, "failed", "launch_failed")
+                if output is not None:
+                    self._complete(attempt, job, output)
+                    return
+            if expired:
+                self._record_exit(attempt, job, "timed_out", "timeout", launched=launched)
+            elif launched:
+                self._record_exit(attempt, job, "failed", "interrupted_or_invalid_output")
+            elif self.stopping:
+                self._record_exit(
+                    attempt, job, "cancelled", "shutdown_before_launch", launched=False
+                )
+            else:
+                self._launch_claimed(attempt, job["id"], workspace, lock)
 
     def tick(self) -> None:
         now = self.store.now()
