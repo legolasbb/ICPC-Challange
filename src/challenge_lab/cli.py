@@ -6,7 +6,7 @@ from datetime import timedelta
 from hashlib import sha256
 from pathlib import Path
 
-from . import operator
+from . import demo, operator
 from .clock import SystemClock
 from .config import Settings
 from .contracts import JobPacket, Role
@@ -56,6 +56,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     toy.add_argument("--size", type=int, default=8)
     toy.add_argument("--count-limit", type=int, default=3)
 
+    commands.add_parser(
+        "demo",
+        help="Run an offline end-to-end campaign with fake inference, promotion, and export_best",
+    )
+
     operator.register(commands)
 
     args = parser.parse_args(argv)
@@ -67,6 +72,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         elif args.command == "toy":
             print(json.dumps(_toy(args), sort_keys=True))
+        elif args.command == "demo":
+            print(json.dumps(demo.run_e2e_demo(), indent=2, sort_keys=True))
         else:
             result = operator.run(args)
             if result is not None:

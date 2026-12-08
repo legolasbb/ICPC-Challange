@@ -32,6 +32,7 @@ def register(commands: argparse._SubParsersAction) -> None:
         "readiness",
         "pause",
         "resume",
+        "set-mode",
         "drain",
         "stop",
         "replay",
@@ -44,11 +45,13 @@ def register(commands: argparse._SubParsersAction) -> None:
         subcommand.add_argument("--socket", type=Path, required=True)
         if name not in {"health", "readiness"}:
             subcommand.add_argument("--campaign", default="toy")
-        if name in {"pause", "resume", "drain", "stop", "command", "export"}:
+        if name in {"pause", "resume", "set-mode", "drain", "stop", "command", "export"}:
             subcommand.add_argument("--revision", type=int)
             subcommand.add_argument("--request-id")
         if name == "resume":
             subcommand.add_argument("mode", choices=[m for m in CampaignMode if m != "paused"])
+        if name == "set-mode":
+            subcommand.add_argument("mode", choices=list(CampaignMode))
         if name == "stop":
             subcommand.add_argument("--confirm", action="store_true", required=True)
         if name in {"page", "replay"}:
@@ -181,7 +184,7 @@ def run(args: argparse.Namespace) -> dict | None:
             )
         case "pause":
             return _submit(args, Action.SET_MODE, {"mode": "paused"})
-        case "resume":
+        case "resume" | "set-mode":
             return _submit(args, Action.SET_MODE, {"mode": args.mode})
         case "drain":
             return _submit(args, Action.DRAIN, {})

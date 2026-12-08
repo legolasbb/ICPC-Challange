@@ -8,6 +8,7 @@ import signal
 import socket
 import stat
 import struct
+from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -61,12 +62,14 @@ class Endpoint:
         *,
         dashboard_uid: int | None = None,
         socket_gid: int | None = None,
+        on_tick: Callable[[], None] | None = None,
     ):
         self.store = store
         self.scheduler = Scheduler(store)
         self.path = path
         self.dashboard_uid = dashboard_uid
         self.socket_gid = socket_gid
+        self.on_tick = on_tick
         self.clients: set[asyncio.Task] = set()
         self.ident = os.geteuid()
         if (dashboard_uid is None) != (socket_gid is None) or (
@@ -279,6 +282,8 @@ class Endpoint:
                 async with server:
                     while not stop.is_set():
                         self.scheduler.tick()
+                        if self.on_tick is not None and not self.scheduler.stopping:
+                            self.on_tick()
                         try:
                             await asyncio.wait_for(stop.wait(), timeout=0.05)
                         except TimeoutError:
