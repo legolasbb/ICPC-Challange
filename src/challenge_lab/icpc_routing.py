@@ -15,7 +15,8 @@ PROBLEM_SUMMARY = (
     "[l_i, r_i], and Cost <= B where T_k = L0 + sum_{h<k} O[pi_h] and "
     "Cost = sum_k (p_in[pi_k]*T_k + p_out[pi_k]*O[pi_k]). "
     "Maximize Points = 100 * ((Q + G) / (Q + 100*(N-1))) * exp(-Cost/B) * exp(-0.002*E) "
-    "where G = sum S[pi_k][pi_{k+1}] and E = sum R[pi_k][pi_{k+1}]. TL=5s, ML=256MiB."
+    "where G = sum S[pi_k][pi_{k+1}] and E = sum R[pi_k][pi_{k+1}]. "
+    "TL=5s, ML=256MiB, Codeforces source size limit <= 64 KB (65,536 bytes)."
 )
 
 EXAMPLE_1_INPUT = """\

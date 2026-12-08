@@ -99,11 +99,11 @@ def _reject_constant(value: str) -> None:
     raise ContractError(f"invalid JSON constant: {value}")
 
 
-def load_json(message: bytes | str) -> object:
+def load_json(message: bytes | str, *, max_bytes: int = MAX_MESSAGE_BYTES) -> object:
     try:
         encoded = message.encode("utf-8") if isinstance(message, str) else message
-        if len(encoded) > MAX_MESSAGE_BYTES:
-            raise ContractError(f"message exceeds {MAX_MESSAGE_BYTES} bytes")
+        if len(encoded) > max_bytes:
+            raise ContractError(f"message exceeds {max_bytes} bytes")
         return json.loads(
             encoded.decode("utf-8"),
             object_pairs_hook=_unique_object,

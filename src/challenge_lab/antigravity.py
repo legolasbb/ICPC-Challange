@@ -19,6 +19,8 @@ from threading import Lock
 from time import monotonic
 
 from ._wire import (
+    MAX_MESSAGE_BYTES,
+    ContractError,
     check_fields,
     load_json,
     require_identifier,
@@ -26,7 +28,14 @@ from ._wire import (
     require_text,
 )
 from .clock import Clock
-from .contracts import CampaignMode, JobPacket, JobResult, ResultStatus, Role
+from .contracts import (
+    MAX_SUMMARY_TEXT_CHARS,
+    CampaignMode,
+    JobPacket,
+    JobResult,
+    ResultStatus,
+    Role,
+)
 from .provider_budget import (
     BudgetBlocked,
     BudgetReason,
@@ -196,7 +205,7 @@ class AntigravityWorker:
         require_text(version, "version", 256)
         if self._local_text(("--version",)).strip() != version:
             raise PreflightError("installed Antigravity version does not match the pinned version")
-        help_text = self._local_text(("--help",))
+        help_text = self._local_text(("--help",), include_stderr=True)
         options = set(re.findall(r"(?<![\w-])--[a-z][a-z0-9-]*\b", help_text))
         missing = _REQUIRED_FLAGS - options
         if missing:
@@ -261,12 +270,16 @@ class AntigravityWorker:
     def ready(self) -> bool:
         return self._models is not None
 
-    def _local_text(self, args: tuple[str, ...]) -> str:
-        result = self._execute(args, min(self._timeout_seconds, 10))
+    def _local_text(self, args: tuple[str, ...], *, include_stderr: bool = False) -> str:
+        result = self._execute(args, min(self._timeout_seconds, 30))
         if result.failure or result.returncode != 0:
             raise PreflightError(f"Antigravity {args[0]} check failed")
         try:
-            return result.stdout.decode("utf-8", errors="strict")
+            text = result.stdout.decode("utf-8", errors="strict")
+            if include_stderr and result.stderr:
+                stderr_text = result.stderr.decode("utf-8", errors="strict")
+                text = f"{text}\n{stderr_text}" if text else stderr_text
+            return text
         except UnicodeDecodeError as error:
             raise PreflightError(f"Antigravity {args[0]} returned invalid text") from error
 
@@ -329,7 +342,13 @@ class AntigravityWorker:
             cli_args.extend(["--effort", binding.effort])
 
         result = self._execute(tuple(cli_args), timeout, cwd=cwd)
-        return _interpret(job, binding, result, self._clock.now())
+        return _interpret(
+            job,
+            binding,
+            result,
+            self._clock.now(),
+            max_output_bytes=self._max_output_bytes,
+        )
 
     def _execute(
         self, args: tuple[str, ...], timeout: float, *, cwd: Path | None = None
@@ -558,12 +577,29 @@ _ERROR_CODES = {
     "MODEL_NOT_FOUND": Status.ENTITLEMENT,
     "RATE_LIMITED": Status.THROTTLED,
     "RESOURCE_EXHAUSTED": Status.THROTTLED,
+    "QUOTA_EXCEEDED": Status.THROTTLED,
+    "QUOTA_EXHAUSTED": Status.THROTTLED,
+    "LIMIT_EXCEEDED": Status.THROTTLED,
+    "TOO_MANY_REQUESTS": Status.THROTTLED,
     "TOOL_DENIED": Status.TOOL_DENIED,
     "TOOL_PERMISSION_DENIED": Status.TOOL_DENIED,
 }
 _DIAGNOSTIC_CODES = re.compile(
     r"(?im)^\s*(?:error:\s*)?(AUTH_REQUIRED|UNAUTHENTICATED|MODEL_NOT_ENTITLED|MODEL_NOT_FOUND"
-    r"|RATE_LIMITED|RESOURCE_EXHAUSTED|TOOL_DENIED|TOOL_PERMISSION_DENIED)\b"
+    r"|RATE_LIMITED|RESOURCE_EXHAUSTED|QUOTA_EXCEEDED|QUOTA_EXHAUSTED|LIMIT_EXCEEDED"
+    r"|TOO_MANY_REQUESTS|TOOL_DENIED|TOOL_PERMISSION_DENIED)\b"
+)
+_QUOTA_LIMIT_TEXT = re.compile(
+    r"(?i)(?:\b(?:5-hour|five[- ]hour|weekly|usage|rate)\s+limit\b"
+    r"|\bhit\s+your\b.{0,40}\blimit\b"
+    r"|\blimit\s+(?:reached|exceeded|exhausted|will\s+refresh)\b"
+    r"|\bquota\s+(?:exceeded|exhausted|limit|reached)\b"
+    r"|\btoo\s+many\s+requests\b"
+    r"|\bresource[_ ]exhausted\b"
+    r"|\b(?:http|status)\s*429\b)"
+)
+_ISO_UTC_TS = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|\+00:00)"
 )
 _AMBIGUOUS = {Status.CRASH, Status.MALFORMED, Status.TIMEOUT, Status.OUTPUT_LIMIT}
 
@@ -581,6 +617,39 @@ def _has_denied_tool_call(tool_calls: object) -> bool:
     return False
 
 
+def _fit_summary_to_wire(job: JobPacket, text: str) -> JobResult:
+    summary = text[:MAX_SUMMARY_TEXT_CHARS]
+    result = JobResult(
+        job_id=job.job_id,
+        parent_hash=job.parent_hash,
+        status=ResultStatus.READY,
+        summary=summary,
+    )
+    try:
+        result.to_json()
+        return result
+    except ContractError:
+        pass
+    lo, hi = 1, len(summary)
+    best = result
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = JobResult(
+            job_id=job.job_id,
+            parent_hash=job.parent_hash,
+            status=ResultStatus.READY,
+            summary=summary[:mid],
+        )
+        try:
+            candidate.to_json()
+        except ContractError:
+            hi = mid - 1
+        else:
+            best = candidate
+            lo = mid + 1
+    return best
+
+
 def _build_job_result(response: object, job: JobPacket) -> JobResult:
     if isinstance(response, dict):
         return JobResult.from_json(json.dumps(response), job)
@@ -589,12 +658,20 @@ def _build_job_result(response: object, job: JobPacket) -> JobResult:
     stripped = response.strip()
     if stripped.startswith("{"):
         return JobResult.from_json(stripped, job)
-    return JobResult(
-        job_id=job.job_id,
-        parent_hash=job.parent_hash,
-        status=ResultStatus.READY,
-        summary=redact(stripped)[:4096],
-    )
+    return _fit_summary_to_wire(job, redact(stripped))
+
+
+def _classify_non_success_text(
+    text: str, observed_at: datetime
+) -> tuple[Status, datetime | None] | None:
+    if not text:
+        return None
+    matches = [_ERROR_CODES[code.upper()] for code in _DIAGNOSTIC_CODES.findall(text)]
+    if matches:
+        return matches[0], _extract_reset(text, observed_at)
+    if _QUOTA_LIMIT_TEXT.search(text):
+        return Status.THROTTLED, _extract_reset(text, observed_at)
+    return None
 
 
 def _interpret(
@@ -602,8 +679,11 @@ def _interpret(
     binding: ModelBinding,
     process: _ProcessResult,
     observed_at: datetime,
+    *,
+    max_output_bytes: int = MAX_MESSAGE_BYTES,
 ) -> Attempt:
     stderr = redact(process.stderr.decode("utf-8", errors="replace"))
+    stdout_text = redact(process.stdout.decode("utf-8", errors="replace"))
     details = {
         "observed_at": observed_at,
         "duration_seconds": process.elapsed,
@@ -621,31 +701,67 @@ def _interpret(
         return _blocked(job, Status.TOOL_DENIED, binding, **details)
 
     try:
-        envelope = load_json(process.stdout)
+        envelope = load_json(process.stdout, max_bytes=max(MAX_MESSAGE_BYTES, max_output_bytes))
         if not isinstance(envelope, dict):
             raise ValueError("provider envelope must be a JSON object")
         error = envelope.get("error")
         if error is not None:
-            error = check_fields(error, {"code"}, {"message", "resets_at"})
-            if isinstance(error["code"], str) and error["code"] in _ERROR_CODES:
-                status = _ERROR_CODES[error["code"]]
-                if status is Status.TOOL_DENIED or envelope.get("status") != "SUCCESS":
-                    return _blocked(
-                        job,
-                        status,
-                        binding,
-                        resets_at=_read_reset(error.get("resets_at"), observed_at),
-                        **details,
+            if isinstance(error, dict):
+                code = error.get("code")
+                if isinstance(code, str) and code.upper() in _ERROR_CODES:
+                    status = _ERROR_CODES[code.upper()]
+                    if status is Status.TOOL_DENIED or envelope.get("status") != "SUCCESS":
+                        reset_raw = error.get("resets_at") or error.get("reset_time")
+                        resets_at = _read_reset(reset_raw, observed_at) or _extract_reset(
+                            f"{error.get('message', '')}\n{stderr}", observed_at
+                        )
+                        return _blocked(
+                            job,
+                            status,
+                            binding,
+                            resets_at=resets_at,
+                            **details,
+                        )
+                if envelope.get("status") != "SUCCESS":
+                    classified = _classify_non_success_text(
+                        f"{json.dumps(error, ensure_ascii=False)}\n{stderr}", observed_at
                     )
+                    if classified is not None:
+                        return _blocked(
+                            job, classified[0], binding, resets_at=classified[1], **details
+                        )
+            elif isinstance(error, str) and envelope.get("status") != "SUCCESS":
+                classified = _classify_non_success_text(f"{error}\n{stderr}", observed_at)
+                if classified is not None:
+                    return _blocked(job, classified[0], binding, resets_at=classified[1], **details)
         if _has_denied_tool_call(envelope.get("tool_calls")):
             return _blocked(job, Status.TOOL_DENIED, binding, **details)
         status_field = envelope.get("status")
+        if isinstance(status_field, str) and status_field.upper() in {"CANCELLED", "CANCELED"}:
+            return _blocked(job, Status.TOOL_DENIED, binding, **details)
+        if isinstance(status_field, str) and status_field.upper() in _ERROR_CODES:
+            status = _ERROR_CODES[status_field.upper()]
+            resets_at = _extract_reset(f"{envelope.get('response', '')}\n{stderr}", observed_at)
+            return _blocked(job, status, binding, resets_at=resets_at, **details)
         if process.returncode != 0 or status_field != "SUCCESS" or error is not None:
+            response_text = envelope.get("response") or envelope.get("result") or ""
+            combined = f"{response_text if isinstance(response_text, str) else ''}\n{stderr}"
+            classified = _classify_non_success_text(combined, observed_at)
+            if classified is not None:
+                return _blocked(job, classified[0], binding, resets_at=classified[1], **details)
             raise ValueError("unsuccessful provider envelope")
-        if "model" not in envelope:
+        if "model" in envelope:
+            if not isinstance(envelope["model"], str):
+                raise ValueError("invalid model in provider envelope")
+            if envelope["model"] != binding.model:
+                return _blocked(job, Status.ENTITLEMENT, binding, **details)
+        elif not (
+            isinstance(envelope.get("num_turns"), int)
+            and not isinstance(envelope.get("num_turns"), bool)
+            and isinstance(envelope.get("duration_seconds"), (int, float))
+            and not isinstance(envelope.get("duration_seconds"), bool)
+        ):
             raise ValueError("missing model in provider envelope")
-        if envelope["model"] != binding.model:
-            return _blocked(job, Status.ENTITLEMENT, binding, **details)
         response = envelope["response"] if "response" in envelope else envelope.get("result")
         result = _build_job_result(response, job)
         conversation_id = envelope.get("conversation_id", envelope.get("session_id"))
@@ -653,7 +769,19 @@ def _interpret(
             require_identifier(conversation_id, "conversation_id")
         usage_raw = envelope.get("usage", {})
         tokens = (
-            check_fields(usage_raw, set(), {"input_tokens", "output_tokens"})
+            check_fields(
+                usage_raw,
+                set(),
+                {
+                    "input_tokens",
+                    "output_tokens",
+                    "thinking_tokens",
+                    "cache_read_tokens",
+                    "cache_write_tokens",
+                    "cache_creation_tokens",
+                    "total_tokens",
+                },
+            )
             if isinstance(usage_raw, dict)
             else {}
         )
@@ -662,7 +790,17 @@ def _interpret(
         result_hash = sha256(result.to_json()).hexdigest()
     except (ValueError, KeyError, TypeError, RecursionError):
         if diagnostics and process.returncode != 0:
-            return _blocked(job, diagnostics[0], binding, **details)
+            return _blocked(
+                job,
+                diagnostics[0],
+                binding,
+                resets_at=_extract_reset(stderr, observed_at),
+                **details,
+            )
+        if process.returncode != 0:
+            classified = _classify_non_success_text(f"{stderr}\n{stdout_text}", observed_at)
+            if classified is not None:
+                return _blocked(job, classified[0], binding, resets_at=classified[1], **details)
         status = Status.MALFORMED if process.returncode == 0 else Status.CRASH
         return _blocked(job, status, binding, reconciliation_required=True, **details)
 
@@ -680,13 +818,19 @@ def _interpret(
 
 
 def _read_reset(value: object, observed_at: datetime) -> datetime | None:
-    if (
-        not isinstance(value, str)
-        or re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", value) is None
-    ):
+    if not isinstance(value, str) or _ISO_UTC_TS.fullmatch(value) is None:
         return None
     try:
         reset = datetime.fromisoformat(value)
     except ValueError:
         return None
     return reset if reset > observed_at else None
+
+
+def _extract_reset(text: str, observed_at: datetime) -> datetime | None:
+    candidates: list[datetime] = []
+    for match in _ISO_UTC_TS.findall(text):
+        parsed = _read_reset(match, observed_at)
+        if parsed is not None:
+            candidates.append(parsed)
+    return min(candidates) if candidates else None

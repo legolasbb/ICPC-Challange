@@ -104,3 +104,235 @@ class IcpcRoutingTests(unittest.TestCase):
         self.assertEqual(summary["steps"][1]["status"], "promoted")
         self.assertEqual(summary["steps"][2]["status"], "stopped")
         self.assertEqual(summary["steps"][2]["reason"], "budget_exhausted")
+
+    def test_live_stage_progress_exposes_current_job_without_counting_usage(self) -> None:
+        from datetime import timedelta
+
+        from challenge_lab.clock import SystemClock
+        from challenge_lab.icpc_live import _clear_live_stage, _ProgressEvent, _set_live_stage
+        from challenge_lab.read_model import snapshot
+        from challenge_lab.scheduler import Scheduler
+        from challenge_lab.store import Store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            clock = SystemClock()
+            with Store(Path(tmp) / "state", clock=clock) as store:
+                store.create_campaign(
+                    "icpc:live-test",
+                    spec_hash="a" * 64,
+                    evaluation_hash="b" * 64,
+                    deadline=clock.now() + timedelta(hours=1),
+                    families=("cpp",),
+                    synthetic=False,
+                )
+                scheduler = Scheduler(store)
+                _set_live_stage(
+                    store,
+                    "icpc:live-test",
+                    _ProgressEvent(
+                        event_type="stage_start",
+                        stage="designer",
+                        role="researcher",
+                        kind="provider",
+                        family_id="cpp",
+                        incumbent_hash="c" * 64,
+                        workspace="cand-test",
+                        model_id="gemini-4-carbon-high",
+                        purpose="[2/4] Designer (Carbon): designing C++ optimization algorithm",
+                    ),
+                    timeout_seconds=450,
+                )
+                scheduler.tick()
+                snap = snapshot(store, scheduler, "icpc:live-test")
+                self.assertIsNotNone(snap["current_job"])
+                self.assertEqual(snap["current_job"]["role"], "researcher")
+                self.assertEqual(snap["current_job"]["model_id"], "gemini-4-carbon-high")
+                self.assertEqual(snap["current_job"]["state"], "running")
+                self.assertNotEqual(snap["blocking_reason"], "reconciliation_required")
+                self.assertIn("[2/4] Designer", snap["current_job"]["purpose"])
+                self.assertEqual(snap["usage"]["calls"], 0)
+                self.assertEqual(snap["usage"]["trials"], 0)
+
+                _clear_live_stage(store, "icpc:live-test")
+                snap_after = snapshot(store, scheduler, "icpc:live-test")
+                self.assertIsNone(snap_after["current_job"])
+
+    def test_async_worker_auto_reconciles_crash_and_detects_quota_exhaustion(self) -> None:
+        import sqlite3
+        import sys
+        import time
+        from datetime import timedelta
+
+        from challenge_lab.antigravity import ModelBinding
+        from challenge_lab.clock import SystemClock
+        from challenge_lab.contracts import CampaignMode, Role
+        from challenge_lab.fake_provider import FAKE_AGY_VERSION
+        from challenge_lab.icpc_live import (
+            DEFAULT_ICPC_PROMPTS,
+            _AsyncStepWorker,
+            _bootstrap_cpp_baseline,
+            _build_step_request,
+            _commit_step_result,
+            _load_progress_state,
+        )
+        from challenge_lab.provider_budget import PoolPolicy, ProviderBudget
+        from challenge_lab.provider_store import SQLiteBudgetStore
+        from challenge_lab.store import Store
+
+        suite = build_routing_suite("quick")
+        baseline = CandidateSource(DEFAULT_BASELINE_CPP.read_bytes())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            provider_ws = root / "provider"
+            provider_ws.mkdir(mode=0o700)
+            settings_path = provider_ws / "settings.json"
+            settings_path.write_text('{"useG1Credits": false}\n', encoding="utf-8")
+
+            # Custom mini fake agy that simulates a crash on call #1, then quota-end crash on #2.
+            fake_cli = provider_ws / "crash_then_ok.py"
+            fake_cli.write_text(
+                f"""\
+import json, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+state_file = Path({str(provider_ws / "state.json")!r})
+st = json.loads(state_file.read_text()) if state_file.exists() else {{"calls": 0, "remaining": 10}}
+
+if args[0] == "--version":
+    print({FAKE_AGY_VERSION!r})
+elif args[0] == "--help":
+    print(
+        "--print --model --output-format --mode --sandbox "
+        "--print-timeout --settings --effort --disable-slash-commands"
+    )
+elif args[0] == "models":
+    print("fixture-neon\\nfixture-hydrogen")
+elif args[0] == "usage":
+    pool = {{"remaining": st["remaining"], "resets_at": "2050-01-01T04:00:00Z"}}
+    print(json.dumps({{"pools": {{"shared": pool, "implementer": pool}}}}))
+elif args[0] == "--print":
+    st["calls"] += 1
+    state_file.write_text(json.dumps(st))
+    if st["calls"] == 1:
+        print('{{"status":', flush=True)
+        sys.exit(1)
+    if st["calls"] == 2:
+        st["remaining"] = 0
+        state_file.write_text(json.dumps(st))
+        print('{{"status":', flush=True)
+        sys.exit(1)
+    model = args[args.index("--model") + 1]
+    payload = {{
+        "status": "SUCCESS",
+        "model": model,
+        "response": "ACTION: REFINE\\nBRIEF: ok",
+        "conversation_id": f"c-{{st['calls']}}",
+        "usage": {{"input_tokens": 10, "output_tokens": 5}},
+    }}
+    print(json.dumps(payload))
+""",
+                encoding="utf-8",
+            )
+
+            clock = SystemClock()
+            with Store(state_dir, clock=clock) as store:
+                store.create_campaign(
+                    "icpc:recover",
+                    spec_hash="a" * 64,
+                    evaluation_hash=suite.manifest_hash,
+                    deadline=clock.now() + timedelta(hours=1),
+                    families=("cpp",),
+                    synthetic=False,
+                )
+                evaluator = RoutingEvaluator(suite, LocalCppRunner(), time_limit_seconds=5.0)
+                _bootstrap_cpp_baseline(store, "icpc:recover", evaluator, baseline)
+                with store.write():
+                    store.db.execute(
+                        "UPDATE campaigns SET mode = 'autonomous' WHERE id = 'icpc:recover'"
+                    )
+                    store.event(
+                        "icpc:recover",
+                        "workflow_rejected",
+                        reason=(
+                            "workspace_security_error:candidate file must be 1..65536 bytes "
+                            "(got 76000 bytes; 64 KB limit): solution.cpp"
+                        ),
+                    )
+
+                stalled, last_improved = _load_progress_state(store, "icpc:recover")
+                self.assertEqual(stalled, 1)
+                self.assertFalse(last_improved)
+
+                req1 = _build_step_request(
+                    store, "icpc:recover", stalled, last_attempt_improved=last_improved
+                )
+                self.assertIsNotNone(req1)
+                assert req1 is not None
+                self.assertEqual(len(req1.recent_rejections), 1)
+                self.assertIn("76000 bytes", str(req1.recent_rejections[0]["reason"]))
+
+                worker = _AsyncStepWorker(
+                    budget_db_path=state_dir / "provider_budget.sqlite3",
+                    worker_command=(sys.executable, str(fake_cli)),
+                    worker_workspace=provider_ws,
+                    agy_version=FAKE_AGY_VERSION,
+                    agy_settings=settings_path,
+                    role_models={
+                        Role.ORCHESTRATOR: ModelBinding("fixture-neon", "shared"),
+                        Role.IMPLEMENTER: ModelBinding("fixture-hydrogen", "implementer"),
+                    },
+                    pool_policies={
+                        "shared": PoolPolicy(10, 0),
+                        "implementer": PoolPolicy(10, 0),
+                    },
+                    evaluator=evaluator,
+                    mode_getter=lambda: CampaignMode.AUTONOMOUS,
+                    prompts_dir=DEFAULT_ICPC_PROMPTS,
+                    step_timeout_seconds=15,
+                )
+                worker.start()
+                try:
+                    # Step 1: transient crash -> auto-reconciled, pending cleared to continue.
+                    worker.submit(req1)
+                    res1 = None
+                    deadline = time.monotonic() + 10.0
+                    while res1 is None and time.monotonic() < deadline:
+                        res1 = worker.poll_result()
+                        time.sleep(0.02)
+                    self.assertIsNotNone(res1)
+                    assert res1 is not None
+                    self.assertEqual(res1.status, "blocked")
+                    self.assertEqual(res1.reason, "crash")
+                    self.assertIsNotNone(res1.reconciled_pending_id)
+                    _commit_step_result(store, "icpc:recover", res1, 15)
+
+                    with sqlite3.connect(
+                        state_dir / "provider_budget.sqlite3", isolation_level=None
+                    ) as bdb:
+                        b = ProviderBudget(
+                            {"shared": PoolPolicy(10, 0), "implementer": PoolPolicy(10, 0)},
+                            SQLiteBudgetStore(bdb, "icpc-routing-primary"),
+                        )
+                        self.assertIsNone(b.state.pending)
+
+                    # Step 2: crash caused by quota reaching 0 -> auto-reconciled and reclassified
+                    # as cooldown with retry_after set to the window reset time.
+                    req2 = _build_step_request(store, "icpc:recover", 1)
+                    assert req2 is not None
+                    worker.submit(req2)
+                    res2 = None
+                    deadline = time.monotonic() + 10.0
+                    while res2 is None and time.monotonic() < deadline:
+                        res2 = worker.poll_result()
+                        time.sleep(0.02)
+                    self.assertIsNotNone(res2)
+                    assert res2 is not None
+                    self.assertEqual(res2.status, "cooldown")
+                    self.assertEqual(res2.reason, "quota_exhausted")
+                    self.assertIsNotNone(res2.retry_after)
+                    self.assertIsNotNone(res2.reconciled_pending_id)
+                finally:
+                    worker.stop()

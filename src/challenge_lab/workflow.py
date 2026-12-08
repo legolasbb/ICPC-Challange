@@ -42,7 +42,7 @@ from .prompts import (
     parse_strategist_action,
 )
 from .provider_budget import BudgetReason, ProviderBudget
-from .runner import CandidateSource, DockerRunner, Execution, RunStatus
+from .runner import MAX_SOURCE_BYTES, CandidateSource, DockerRunner, Execution, RunStatus
 from .store import Row, Store, digest, json_text
 from .toy import ToyInstance
 from .workspace import (
@@ -322,12 +322,22 @@ class CampaignWorkflow:
         self.active_provider_job: str | None = None
         self.stalled_trials = self.store.row(
             "SELECT count(*) AS stalls FROM events WHERE campaign_id = ? "
-            "AND action IN ('candidate_rejected', 'workspace_rejected') "
+            "AND action IN ('candidate_rejected', 'workspace_rejected', 'workflow_rejected') "
             "AND sequence > coalesce((SELECT max(sequence) FROM events WHERE campaign_id = ? "
             "AND action = 'candidate_promoted'), 0)",
             campaign_id,
             campaign_id,
         )["stalls"]
+        latest_outcome = self.store.row(
+            "SELECT action FROM events WHERE campaign_id = ? "
+            "AND action IN ('candidate_promoted', 'candidate_rejected', "
+            "'workspace_rejected', 'workflow_rejected') "
+            "ORDER BY sequence DESC LIMIT 1",
+            campaign_id,
+        )
+        self.last_attempt_improved = (
+            latest_outcome is not None and latest_outcome["action"] == "candidate_promoted"
+        )
 
     def bootstrap_baseline(self, source: CandidateSource) -> EvaluationResult:
         """Evaluate and persist the initial baseline candidate as the campaign incumbent."""
@@ -448,6 +458,22 @@ class CampaignWorkflow:
                 "score": row["raw_score"],
                 "valid": bool(row["validated"]),
                 "approved": bool(row["approved"]),
+            }
+            for row in rows
+        ]
+
+    def _recent_rejections(self) -> list[dict[str, object]]:
+        rows = self.store.db.execute(
+            "SELECT action, reason, timestamp FROM events WHERE campaign_id = ? "
+            "AND action IN ('workspace_rejected', 'workflow_rejected') "
+            "ORDER BY sequence DESC LIMIT 4",
+            (self.campaign_id,),
+        ).fetchall()
+        return [
+            {
+                "action": row["action"],
+                "reason": row["reason"] or "",
+                "timestamp": row["timestamp"],
             }
             for row in rows
         ]
@@ -886,6 +912,7 @@ class CampaignWorkflow:
         incumbent_source = CandidateSource(incumbent_bytes)
         instruction_ids = [str(item["id"]) for item in instructions]
         recent_trials = self._recent_trials()
+        recent_rejections = self._recent_rejections()
 
         # 1. Seed a fresh isolated candidate directory with the current incumbent.
         candidate_dir = self.store.workspaces / f"cand-{uuid4().hex[:12]}"
@@ -911,6 +938,11 @@ class CampaignWorkflow:
                 stalled_trials=self.stalled_trials,
                 remaining_calls=self._remaining_calls_hint(limits, calls_used),
                 prompts_dir=self.prompts_dir,
+                incumbent_size_bytes=len(incumbent_bytes),
+                max_source_bytes=MAX_SOURCE_BYTES,
+                recent_rejections=recent_rejections,
+                last_attempt_improved=self.last_attempt_improved,
+                explore_after_stalls=self.explore_after_stalls,
             )
             _, strat_attempt = await self._run_role(
                 role=Role.ORCHESTRATOR,
@@ -936,6 +968,8 @@ class CampaignWorkflow:
                 stalled_trials=self.stalled_trials,
                 explore_after_stalls=self.explore_after_stalls,
             )
+            if self.last_attempt_improved and strategy_action == "explore":
+                strategy_action = "refine"
             self._acknowledge_instructions(instruction_ids)
             if strategy_action == "stop":
                 with self.store.write():
@@ -952,10 +986,15 @@ class CampaignWorkflow:
                     agent_summary=strategy_brief,
                 )
 
-        # 3. Optional Algorithmic Designer (Carbon, --mode plan) on EXPLORE or stall.
-        should_design = self.provider.has_role(Role.RESEARCHER) and (
-            strategy_action == "explore"
-            or (strategy_action is None and self.stalled_trials >= self.explore_after_stalls)
+        # 3. Optional Algorithmic Designer (Carbon, --mode plan) on EXPLORE or stall,
+        # but keep refining while the previous attempt improved.
+        should_design = (
+            not self.last_attempt_improved
+            and self.provider.has_role(Role.RESEARCHER)
+            and (
+                strategy_action == "explore"
+                or (strategy_action is None and self.stalled_trials >= self.explore_after_stalls)
+            )
         )
         if should_design:
             design_prompt = build_designer_prompt(
@@ -968,6 +1007,9 @@ class CampaignWorkflow:
                 recent_trials=recent_trials,
                 active_instructions=instructions,
                 prompts_dir=self.prompts_dir,
+                incumbent_size_bytes=len(incumbent_bytes),
+                max_source_bytes=MAX_SOURCE_BYTES,
+                recent_rejections=recent_rejections,
             )
             _, design_attempt = await self._run_role(
                 role=Role.RESEARCHER,
@@ -1012,6 +1054,9 @@ class CampaignWorkflow:
             strategy_brief=strategy_brief,
             design_proposal=design_proposal,
             prompts_dir=self.prompts_dir,
+            incumbent_size_bytes=len(incumbent_bytes),
+            max_source_bytes=MAX_SOURCE_BYTES,
+            recent_rejections=recent_rejections,
         )
         packet, attempt = await self._run_role(
             role=coding_role,
@@ -1046,6 +1091,7 @@ class CampaignWorkflow:
             )
         except (WorkspaceSecurityError, ValueError) as error:
             self.stalled_trials += 1
+            self.last_attempt_improved = False
             with self.store.write():
                 self.store.event(
                     self.campaign_id,
@@ -1230,6 +1276,7 @@ class CampaignWorkflow:
 
         if promoted:
             self.stalled_trials = 0
+            self.last_attempt_improved = True
             return StepOutcome(
                 status="promoted",
                 reason="promoted",
@@ -1243,6 +1290,7 @@ class CampaignWorkflow:
                 agent_summary=agent_summary,
             )
         self.stalled_trials += 1
+        self.last_attempt_improved = False
         return StepOutcome(
             status="kept_incumbent",
             reason=reason,

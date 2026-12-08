@@ -548,6 +548,12 @@ class Scheduler:
         return predates_completion_proof and self.store.now() < job["lease_expiry"]
 
     def _recover_or_monitor(self, job: Row) -> None:
+        if (
+            job["id"].startswith("icpc:live:")
+            and job["lease_expiry"] is not None
+            and self.store.now() < job["lease_expiry"]
+        ):
+            return
         attempt = self.store.row("SELECT * FROM attempts WHERE job_id = ?", job["id"])
         paid = job["kind"] in PROVIDER_KINDS or attempt["usage_status"] != "local"
         if paid:
