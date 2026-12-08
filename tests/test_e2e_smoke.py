@@ -20,12 +20,14 @@ class EndToEndSmokeTests(unittest.TestCase):
         self.assertTrue(summary["export_verified"])
         self.assertEqual(summary["export_source_hash"], ToyFixture.CHALLENGER.source.source_hash)
         self.assertEqual(summary["export_score"], summary["promoted_score"])
-        self.assertEqual(summary["inference_calls"], 2)
+        self.assertEqual(summary["inference_calls"], 5)
 
         self.assertEqual(len(summary["steps"]), 3)
         self.assertEqual(summary["steps"][0]["status"], "kept_incumbent")
         self.assertEqual(summary["steps"][0]["reason"], "regressed")
+        self.assertTrue(summary["steps"][0]["used_designer"])
         self.assertEqual(summary["steps"][1]["status"], "promoted")
+        self.assertFalse(summary["steps"][1]["used_designer"])
         self.assertEqual(summary["steps"][2]["status"], "stopped")
         self.assertEqual(summary["steps"][2]["reason"], "budget_exhausted")
 

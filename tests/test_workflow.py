@@ -1,4 +1,4 @@
-"""Unit tests for Option-1 workflow, workspace security, and fake `agy` campaign replay."""
+"""Unit tests for role prompts, workspace security, and Neon/Carbon/Implementer campaign replay."""
 
 import json
 import sys
@@ -19,7 +19,10 @@ from challenge_lab.prompts import (
     DEFAULT_PROBLEM_SUMMARY,
     PROMPT_VERSION,
     build_coding_task_prompt,
-    build_plan_task_prompt,
+    build_designer_prompt,
+    build_strategist_prompt,
+    load_role_prompt,
+    parse_strategist_action,
 )
 from challenge_lab.provider_budget import PoolPolicy, ProviderBudget
 from challenge_lab.provider_store import SQLiteBudgetStore
@@ -55,10 +58,19 @@ def _submit_command(
 
 
 class PromptTests(unittest.TestCase):
-    def test_coding_and_plan_prompts_are_versioned_and_bounded(self) -> None:
+    def test_role_prompts_load_editable_files_and_stay_bounded(self) -> None:
         self.assertEqual(PROMPT_VERSION, 1)
+        self.assertIn("Strategist (Neon)", load_role_prompt("strategist"))
+        self.assertIn("Algorithmic Designer (Carbon)", load_role_prompt("designer"))
+        self.assertIn("Implementer", load_role_prompt("implementer"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            custom_dir = Path(tmp)
+            (custom_dir / "strategist.md").write_text("CUSTOM STRATEGIST ROLE", encoding="utf-8")
+            self.assertEqual(load_role_prompt("strategist", custom_dir), "CUSTOM STRATEGIST ROLE")
+
         incumbent = "a" * 64
-        coding = build_coding_task_prompt(
+        strat = build_strategist_prompt(
             campaign_id="toy:test",
             problem_summary=DEFAULT_PROBLEM_SUMMARY,
             entrypoint="solver.py",
@@ -67,23 +79,46 @@ class PromptTests(unittest.TestCase):
             incumbent_score=780,
             recent_trials=[{"candidate_hash": incumbent, "score": 780}] * 20,
             active_instructions=[{"id": "dir-1", "priority": "directive", "text": "Use top-k."}],
+            stalled_trials=1,
             remaining_calls=5,
         )
-        self.assertIn("[prompt=v1 mode=accept-edits]", coding)
-        self.assertIn("Use top-k.", coding)
-        self.assertLessEqual(len(coding), 4096)
+        self.assertIn("role=strategist mode=plan", strat)
+        self.assertLessEqual(len(strat), 4096)
 
-        plan = build_plan_task_prompt(
+        design = build_designer_prompt(
             campaign_id="toy:test",
             problem_summary=DEFAULT_PROBLEM_SUMMARY,
             entrypoint="solver.py",
             incumbent_hash=incumbent,
             incumbent_score=780,
+            strategy_brief="ACTION: EXPLORE\nBRIEF: Try heap top-k.",
             recent_trials=[],
             active_instructions=[],
         )
-        self.assertIn("[prompt=v1 mode=plan]", plan)
-        self.assertLessEqual(len(plan), 4096)
+        self.assertIn("role=designer mode=plan", design)
+        self.assertLessEqual(len(design), 4096)
+
+        coding = build_coding_task_prompt(
+            campaign_id="toy:test",
+            problem_summary=DEFAULT_PROBLEM_SUMMARY,
+            entrypoint="solver.py",
+            allowed_paths=("solver.py",),
+            incumbent_hash=incumbent,
+            incumbent_score=780,
+            recent_trials=[],
+            active_instructions=[],
+            strategy_brief="Refine sorting.",
+            design_proposal="APPROACH: topk",
+        )
+        self.assertIn("role=implementer mode=accept-edits", coding)
+        self.assertIn("design_proposal", coding)
+        self.assertLessEqual(len(coding), 4096)
+
+        self.assertEqual(parse_strategist_action("ACTION: EXPLORE\nTry new algo")[0], "explore")
+        self.assertEqual(parse_strategist_action("ACTION: REFINE\nTune")[0], "refine")
+        self.assertEqual(parse_strategist_action("ACTION: STOP\nDone")[0], "stop")
+        self.assertEqual(parse_strategist_action("No header", stalled_trials=2)[0], "explore")
+        self.assertEqual(parse_strategist_action("No header", stalled_trials=0)[0], "refine")
 
 
 class WorkspaceSecurityTests(unittest.TestCase):
@@ -170,7 +205,8 @@ class CampaignReplayTests(unittest.TestCase):
         root: Path,
         script: dict[str, Any],
         *,
-        max_calls: int = 4,
+        shared_calls: int = 5,
+        hydrogen_calls: int = 4,
     ) -> tuple[Store, CampaignWorkflow, AntigravityProvider, Path]:
         clock = FixedClock()
         suite = default_toy_suite()
@@ -206,7 +242,7 @@ class CampaignReplayTests(unittest.TestCase):
         )
         worker.preflight(version=FAKE_AGY_VERSION, settings=settings, tool_policy_verified=True)
         budget = ProviderBudget(
-            {"shared": PoolPolicy(max_calls, 0)},
+            {"shared": PoolPolicy(shared_calls, 0), "hydrogen": PoolPolicy(hydrogen_calls, 0)},
             SQLiteBudgetStore(store.db, "replay-primary"),
         )
         provider = AntigravityProvider(
@@ -215,7 +251,9 @@ class CampaignReplayTests(unittest.TestCase):
             clock,
             lambda: CampaignMode(store.campaign(campaign_id)["mode"]),
             {
-                Role.IMPLEMENTER: ModelBinding("fixture-neon", "shared", "high"),
+                Role.ORCHESTRATOR: ModelBinding("fixture-neon", "shared", "high"),
+                Role.RESEARCHER: ModelBinding("fixture-carbon", "shared"),
+                Role.IMPLEMENTER: ModelBinding("fixture-hydrogen", "hydrogen"),
             },
             lambda _attempt: None,
         )
@@ -231,7 +269,7 @@ class CampaignReplayTests(unittest.TestCase):
         workflow = CampaignWorkflow(store, campaign_id, provider, evaluator, budget=budget)
         return store, workflow, provider, provider_ws
 
-    def test_full_campaign_replay_modes_directives_regression_failure_symlink_promotion_and_budget(
+    def test_full_campaign_replay_neon_carbon_implementer_security_promotion_and_budget(
         self,
     ) -> None:
         challenger = ToyFixture.CHALLENGER.source
@@ -248,25 +286,32 @@ class CampaignReplayTests(unittest.TestCase):
                     "account": "user@example.invalid",
                     "pools": {
                         "shared": {"remaining": 20, "resets_at": "2050-01-01T04:00:00Z"},
+                        "hydrogen": {"remaining": 20, "resets_at": "2050-01-01T04:00:00Z"},
                     },
                 },
                 "responses": [
-                    # Step 1: regressed candidate -> incumbent preserved
+                    # Step 1 (EXPLORE): Neon -> Carbon -> Implementer -> regressed
+                    {"summary": "ACTION: EXPLORE\nBRIEF: Try empty selection."},
+                    {"summary": "APPROACH: empty\nMECHANISM: Output []."},
                     {
                         "summary": "Tested empty selection.",
                         "write_files": {"solver.py": REGRESSED_BYTES.decode("utf-8")},
                     },
-                    # Step 2: invalid output candidate -> incumbent preserved
+                    # Step 2 (REFINE): Neon -> Implementer (no Carbon) -> invalid output
+                    {"summary": "ACTION: REFINE\nBRIEF: Test output formatting."},
                     {
                         "summary": "Emitted broken output format.",
                         "write_files": {"solver.py": INVALID_BYTES.decode("utf-8")},
                     },
-                    # Step 3: symlink planted in workspace -> rejected by security guard
+                    # Step 3 (REFINE): Neon -> Implementer -> symlink attack -> rejected
+                    {"summary": "ACTION: REFINE\nBRIEF: Adjust solver."},
                     {
                         "summary": "Attempted symlink swap.",
                         "create_symlink": {"path": "solver.py", "target": str(outside)},
                     },
-                    # Step 4: optimal challenger -> promoted
+                    # Step 4 (EXPLORE): Neon -> Carbon -> Implementer -> optimal challenger
+                    {"summary": "ACTION: EXPLORE\nBRIEF: Design optimal top-k selector."},
+                    {"summary": "APPROACH: topk\nMECHANISM: Sort values descending."},
                     {
                         "summary": "Implemented top-k descending sort selector.",
                         "write_files": {"solver.py": challenger.contents.decode("utf-8")},
@@ -274,8 +319,11 @@ class CampaignReplayTests(unittest.TestCase):
                 ],
             }
 
-            # Budget allows exactly 4 coding calls; step 5 stops cleanly on budget exhaustion.
-            store, workflow, provider, provider_ws = self._build_harness(root, script, max_calls=4)
+            # shared=6 (step1=2, step2=1, step3=1, step4=2 -> 0 left for step5)
+            # hydrogen=4 (step1=1, step2=1, step3=1, step4=1 -> 0 left)
+            store, workflow, provider, provider_ws = self._build_harness(
+                root, script, shared_calls=6, hydrogen_calls=4
+            )
             campaign_id = "toy:replay"
             baseline_eval = workflow.bootstrap_baseline(baseline)
             self.assertIsNotNone(baseline_eval.aggregate)
@@ -309,15 +357,19 @@ class CampaignReplayTests(unittest.TestCase):
             outcomes = workflow.run(max_steps=6)
             self.assertEqual(len(outcomes), 5)
 
-            # Step 1: regression keeps baseline incumbent.
+            # Step 1: EXPLORE used Carbon, regression keeps baseline incumbent.
             self.assertEqual(outcomes[0].status, "kept_incumbent")
             self.assertEqual(outcomes[0].reason, "regressed")
+            self.assertEqual(outcomes[0].strategy_action, "explore")
+            self.assertTrue(outcomes[0].used_designer)
             self.assertEqual(outcomes[0].incumbent_hash, baseline.source_hash)
             self.assertEqual(outcomes[0].incumbent_score, baseline_score)
 
-            # Step 2: invalid challenger output keeps baseline incumbent.
+            # Step 2: REFINE skipped Carbon, invalid challenger keeps baseline incumbent.
             self.assertEqual(outcomes[1].status, "kept_incumbent")
             self.assertEqual(outcomes[1].reason, "invalid_challenger")
+            self.assertEqual(outcomes[1].strategy_action, "refine")
+            self.assertFalse(outcomes[1].used_designer)
             self.assertEqual(outcomes[1].incumbent_hash, baseline.source_hash)
 
             # Step 3: symlink inside candidate workspace rejected, incumbent preserved.
@@ -325,10 +377,12 @@ class CampaignReplayTests(unittest.TestCase):
             self.assertEqual(outcomes[2].reason, "workspace_security_error")
             self.assertEqual(outcomes[2].incumbent_hash, baseline.source_hash)
 
-            # Step 4: valid improvement promotes challenger to incumbent.
+            # Step 4: EXPLORE used Carbon, valid improvement promotes challenger to incumbent.
             self.assertEqual(outcomes[3].status, "promoted")
+            self.assertTrue(outcomes[3].used_designer)
             self.assertEqual(outcomes[3].incumbent_hash, challenger.source_hash)
             self.assertGreater(outcomes[3].incumbent_score, baseline_score)
+            self.assertEqual(workflow.stalled_trials, 0)
 
             # Step 5: budget exhausted stops cleanly without launching another subprocess.
             self.assertEqual(outcomes[4].status, "stopped")
@@ -356,10 +410,22 @@ class CampaignReplayTests(unittest.TestCase):
                 for line in (provider_ws / "trace.jsonl").read_text("utf-8").splitlines()
             ]
             inference_trace = [row for row in trace if row["command"] == "inference"]
-            self.assertEqual(len(inference_trace), 4)
-            self.assertTrue(all(row["mode"] == "accept-edits" for row in inference_trace))
-            self.assertTrue(all(row["effort"] == "high" for row in inference_trace))
-            self.assertTrue(all(row["has_instructions"] for row in inference_trace))
+            self.assertEqual(len(inference_trace), 10)
+            self.assertEqual(
+                [row["mode"] for row in inference_trace],
+                [
+                    "plan",
+                    "plan",
+                    "accept-edits",
+                    "plan",
+                    "accept-edits",
+                    "plan",
+                    "accept-edits",
+                    "plan",
+                    "plan",
+                    "accept-edits",
+                ],
+            )
             self.assertTrue(all(not row["api_credentials"] for row in trace))
 
     def test_provider_throttle_records_cooldown_and_stops_cleanly(self) -> None:
@@ -369,6 +435,7 @@ class CampaignReplayTests(unittest.TestCase):
                 "account": "user@example.invalid",
                 "pools": {
                     "shared": {"remaining": 10, "resets_at": "2050-01-01T04:00:00Z"},
+                    "hydrogen": {"remaining": 10, "resets_at": "2050-01-01T04:00:00Z"},
                 },
             },
             "responses": [

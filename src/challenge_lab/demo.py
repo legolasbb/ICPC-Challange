@@ -1,4 +1,4 @@
-"""Offline end-to-end demo wiring controller, evaluator, fake `agy`, and Option-1 workflow."""
+"""Offline end-to-end demo wiring controller, evaluator, fake `agy`, and multi-role workflow."""
 
 import argparse
 import asyncio
@@ -44,12 +44,34 @@ def _demo_script(challenger_text: str) -> dict[str, Any]:
             },
         },
         "responses": [
-            # Step 1: `agy` edits solver.py into a regressed candidate -> incumbent preserved
+            # Step 1 (EXPLORE): Neon (plan) -> Carbon (plan) -> Implementer (edits) -> regressed
+            {
+                "summary": (
+                    "ACTION: EXPLORE\n"
+                    "HYPOTHESIS: Test an empty conservative baseline sanity check.\n"
+                    "BRIEF: Ask Carbon to propose a lower-bound sanity check."
+                )
+            },
+            {
+                "summary": (
+                    "APPROACH: empty_selector\n"
+                    "MECHANISM: Output an empty JSON array to verify regression guard.\n"
+                    "EXPECTED_BENEFIT: Confirms evaluator rejects score regressions.\n"
+                    "FAILURE_MODE: Scores zero and preserves incumbent."
+                )
+            },
             {
                 "summary": "Tried empty selection in solver.py to verify regression guard.",
                 "write_files": {"solver.py": REGRESSED_SOURCE.decode("utf-8")},
             },
-            # Step 2: `agy` edits solver.py into optimal top-k challenger -> promoted
+            # Step 2 (REFINE): Neon (plan) -> Implementer (accept-edits, skips Carbon) -> promoted
+            {
+                "summary": (
+                    "ACTION: REFINE\n"
+                    "HYPOTHESIS: Sort values descending and pick top count_limit indices.\n"
+                    "BRIEF: Implement greedy top-k selection per operator directive."
+                )
+            },
             {
                 "summary": "Updated solver.py to sort values descending and pick top count_limit.",
                 "write_files": {"solver.py": challenger_text},
@@ -149,9 +171,9 @@ def run_e2e_demo() -> dict[str, Any]:
                         settings=settings_path,
                         tool_policy_verified=True,
                     )
-                    # Budget allows exactly 2 coding calls (step 1 + step 2); step 3 stops cleanly.
+                    # Budget allows 5 calls: step 1 uses 2 shared + 1 hydrogen; step 2 uses 1+1.
                     budget = ProviderBudget(
-                        {"shared": PoolPolicy(2, 0)},
+                        {"shared": PoolPolicy(3, 0), "hydrogen": PoolPolicy(2, 0)},
                         SQLiteBudgetStore(store.db, "demo-primary"),
                     )
                     provider = AntigravityProvider(
@@ -160,7 +182,9 @@ def run_e2e_demo() -> dict[str, Any]:
                         clock,
                         lambda: CampaignMode(store.campaign(campaign_id)["mode"]),
                         {
-                            Role.IMPLEMENTER: ModelBinding("fixture-neon", "shared", "high"),
+                            Role.ORCHESTRATOR: ModelBinding("fixture-neon", "shared", "high"),
+                            Role.RESEARCHER: ModelBinding("fixture-carbon", "shared"),
+                            Role.IMPLEMENTER: ModelBinding("fixture-hydrogen", "hydrogen"),
                         },
                         lambda _attempt: None,
                     )
@@ -285,6 +309,8 @@ def run_e2e_demo() -> dict[str, Any]:
                 {
                     "status": item.status,
                     "reason": item.reason,
+                    "strategy_action": item.strategy_action,
+                    "used_designer": item.used_designer,
                     "candidate_score": item.candidate_score,
                     "incumbent_score": item.incumbent_score,
                     "calls_made": item.calls_made,

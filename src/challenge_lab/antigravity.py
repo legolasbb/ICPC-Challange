@@ -409,6 +409,12 @@ class AntigravityProvider:
         self._record_attempt = record_attempt
         self._dispatch = Lock()
 
+    def has_role(self, role: Role) -> bool:
+        binding = self._models.get(role)
+        return binding is not None and (
+            not self._worker.ready or self._worker.supports(binding.model)
+        )
+
     def refresh_usage(self) -> UsageSnapshot:
         with self._dispatch:
             if self._mode() not in _PROVIDER_MODES:

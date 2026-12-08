@@ -1,4 +1,4 @@
-"""Lean Option-1 agent campaign loop: `agy` edits isolated candidate workspaces directly."""
+"""Lean Option-1 campaign loop: Neon (plan) -> optional Carbon (plan) -> Implementer (edits)."""
 
 import json
 from collections.abc import Callable, Mapping
@@ -27,7 +27,13 @@ from .evaluation import (
     evaluate_pair,
     score_case,
 )
-from .prompts import DEFAULT_PROBLEM_SUMMARY, build_coding_task_prompt
+from .prompts import (
+    DEFAULT_PROBLEM_SUMMARY,
+    build_coding_task_prompt,
+    build_designer_prompt,
+    build_strategist_prompt,
+    parse_strategist_action,
+)
 from .provider_budget import BudgetReason, ProviderBudget
 from .runner import CandidateSource, DockerRunner, Execution, RunStatus
 from .store import Store, digest, json_text
@@ -258,11 +264,13 @@ class StepOutcome:
     candidate_hash: str | None = None
     candidate_score: float | int | None = None
     calls_made: int = 0
+    strategy_action: str | None = None
+    used_designer: bool = False
     agent_summary: str | None = None
 
 
 class CampaignWorkflow:
-    """Copy incumbent -> run `agy` in isolated dir -> verify safety -> evaluate -> promote/keep."""
+    """Orchestrate Neon (plan), optional Carbon (plan), and Implementer (accept-edits)."""
 
     def __init__(
         self,
@@ -276,6 +284,8 @@ class CampaignWorkflow:
         problem_summary: str = DEFAULT_PROBLEM_SUMMARY,
         agent_role: Role = Role.IMPLEMENTER,
         family_id: str | None = None,
+        prompts_dir: Path | None = None,
+        explore_after_stalls: int = 2,
         step_timeout_seconds: int = 120,
         budget: ProviderBudget | None = None,
         clock: Clock | None = None,
@@ -289,9 +299,12 @@ class CampaignWorkflow:
         self.problem_summary = problem_summary
         self.agent_role = agent_role
         self.family_id = family_id
+        self.prompts_dir = prompts_dir
+        self.explore_after_stalls = explore_after_stalls
         self.step_timeout_seconds = step_timeout_seconds
         self.budget = budget
         self.clock = clock if clock is not None else store.clock
+        self.stalled_trials = 0
 
     def bootstrap_baseline(self, source: CandidateSource) -> EvaluationResult:
         """Evaluate and persist the initial baseline candidate as the campaign incumbent."""
@@ -588,8 +601,44 @@ class CampaignWorkflow:
             calls_made=calls_made,
         )
 
+    def _run_role(
+        self,
+        *,
+        role: Role,
+        agent_mode: AgentMode,
+        parent_hash: str,
+        spec_hash: str,
+        evaluation_hash: str,
+        family_id: str,
+        task: str,
+        workspace: Path,
+    ) -> tuple[JobPacket, Attempt]:
+        packet = JobPacket(
+            job_id=f"wf:{role.value}:{uuid4().hex[:12]}",
+            campaign_id=self.campaign_id,
+            role=role,
+            parent_hash=parent_hash,
+            spec_hash=spec_hash,
+            task=task,
+            deadline=self.clock.now() + timedelta(seconds=self.step_timeout_seconds),
+            allowed_paths=self.allowed_paths,
+        )
+        attempt = self.provider.run_attempt(
+            packet,
+            workspace=workspace,
+            agent_mode=agent_mode,
+        )
+        self._record_provider_attempt(
+            packet=packet,
+            family_id=family_id,
+            evaluation_hash=evaluation_hash,
+            attempt=attempt,
+            workspace_name=workspace.name,
+        )
+        return packet, attempt
+
     def step(self) -> StepOutcome:
-        """Execute one Option-1 coding trial: seed workspace -> run `agy` -> verify -> evaluate."""
+        """Execute one trial: seed workspace -> Neon/Carbon (plan) -> Implementer -> eval."""
         apply_pending(self.store)
         self._expire_instructions()
         campaign = self.store.campaign(self.campaign_id)
@@ -632,7 +681,112 @@ class CampaignWorkflow:
         candidate_dir = self.store.workspaces / f"cand-{uuid4().hex[:12]}"
         prepare_candidate_workspace({self.entrypoint: incumbent_bytes}, candidate_dir)
 
-        # 2. Delegate the coding task directly to unmodified `agy` inside `candidate_dir`.
+        calls_made = 0
+        strategy_action: str | None = None
+        strategy_brief: str | None = None
+        design_proposal: str | None = None
+        used_designer = False
+
+        # 2. Optional Strategist (Neon, --mode plan) when Role.ORCHESTRATOR is bound.
+        if self.provider.has_role(Role.ORCHESTRATOR):
+            strat_prompt = build_strategist_prompt(
+                campaign_id=self.campaign_id,
+                problem_summary=self.problem_summary,
+                entrypoint=self.entrypoint,
+                allowed_paths=self.allowed_paths,
+                incumbent_hash=incumbent_hash,
+                incumbent_score=incumbent_score,
+                recent_trials=recent_trials,
+                active_instructions=instructions,
+                stalled_trials=self.stalled_trials,
+                remaining_calls=self._remaining_calls_hint(limits, calls_used),
+                prompts_dir=self.prompts_dir,
+            )
+            _, strat_attempt = self._run_role(
+                role=Role.ORCHESTRATOR,
+                agent_mode=AgentMode.PLAN,
+                parent_hash=incumbent_hash,
+                spec_hash=campaign["spec_hash"],
+                evaluation_hash=campaign["evaluation_hash"],
+                family_id=MAINTENANCE_FAMILY,
+                task=strat_prompt,
+                workspace=candidate_dir,
+            )
+            calls_made += int(strat_attempt.exit_code is not None)
+            if strat_attempt.status is not Status.SUCCESS:
+                return self._handle_provider_failure(
+                    strat_attempt,
+                    incumbent_hash=incumbent_hash,
+                    incumbent_score=incumbent_score,
+                    calls_made=calls_made,
+                )
+            strategy_action, strategy_brief = parse_strategist_action(
+                strat_attempt.result.summary,
+                stalled_trials=self.stalled_trials,
+                explore_after_stalls=self.explore_after_stalls,
+            )
+            self._acknowledge_instructions(instruction_ids)
+            if strategy_action == "stop":
+                with self.store.write():
+                    self.store.event(
+                        self.campaign_id, "strategist_stopped", reason=strategy_brief[:256]
+                    )
+                return StepOutcome(
+                    status="stopped",
+                    reason="strategist_stopped",
+                    incumbent_hash=incumbent_hash,
+                    incumbent_score=incumbent_score,
+                    calls_made=calls_made,
+                    strategy_action="stop",
+                    agent_summary=strategy_brief,
+                )
+
+        # 3. Optional Algorithmic Designer (Carbon, --mode plan) on EXPLORE or stall.
+        should_design = self.provider.has_role(Role.RESEARCHER) and (
+            strategy_action == "explore"
+            or (strategy_action is None and self.stalled_trials >= self.explore_after_stalls)
+        )
+        if should_design:
+            design_prompt = build_designer_prompt(
+                campaign_id=self.campaign_id,
+                problem_summary=self.problem_summary,
+                entrypoint=self.entrypoint,
+                incumbent_hash=incumbent_hash,
+                incumbent_score=incumbent_score,
+                strategy_brief=strategy_brief or "Propose a stronger algorithmic approach.",
+                recent_trials=recent_trials,
+                active_instructions=instructions,
+                prompts_dir=self.prompts_dir,
+            )
+            _, design_attempt = self._run_role(
+                role=Role.RESEARCHER,
+                agent_mode=AgentMode.PLAN,
+                parent_hash=incumbent_hash,
+                spec_hash=campaign["spec_hash"],
+                evaluation_hash=campaign["evaluation_hash"],
+                family_id=family_id,
+                task=design_prompt,
+                workspace=candidate_dir,
+            )
+            calls_made += int(design_attempt.exit_code is not None)
+            if design_attempt.status is not Status.SUCCESS:
+                return self._handle_provider_failure(
+                    design_attempt,
+                    incumbent_hash=incumbent_hash,
+                    incumbent_score=incumbent_score,
+                    calls_made=calls_made,
+                )
+            design_proposal = design_attempt.result.summary
+            used_designer = True
+
+        # 4. Implementer (--mode accept-edits) edits the isolated candidate workspace directly.
+        coding_role = (
+            Role.SENIOR
+            if self.agent_role is Role.IMPLEMENTER
+            and not self.provider.has_role(Role.IMPLEMENTER)
+            and self.provider.has_role(Role.SENIOR)
+            else self.agent_role
+        )
         task_prompt = build_coding_task_prompt(
             campaign_id=self.campaign_id,
             problem_summary=self.problem_summary,
@@ -642,31 +796,22 @@ class CampaignWorkflow:
             incumbent_score=incumbent_score,
             recent_trials=recent_trials,
             active_instructions=instructions,
-            remaining_calls=self._remaining_calls_hint(limits, calls_used),
+            remaining_calls=self._remaining_calls_hint(limits, calls_used + calls_made),
+            strategy_brief=strategy_brief,
+            design_proposal=design_proposal,
+            prompts_dir=self.prompts_dir,
         )
-        packet = JobPacket(
-            job_id=f"wf:code:{uuid4().hex[:12]}",
-            campaign_id=self.campaign_id,
-            role=self.agent_role,
+        packet, attempt = self._run_role(
+            role=coding_role,
+            agent_mode=AgentMode.ACCEPT_EDITS,
             parent_hash=incumbent_hash,
             spec_hash=campaign["spec_hash"],
-            task=task_prompt,
-            deadline=self.clock.now() + timedelta(seconds=self.step_timeout_seconds),
-            allowed_paths=self.allowed_paths,
-        )
-        attempt = self.provider.run_attempt(
-            packet,
-            workspace=candidate_dir,
-            agent_mode=AgentMode.ACCEPT_EDITS,
-        )
-        calls_made = int(attempt.exit_code is not None)
-        self._record_provider_attempt(
-            packet=packet,
-            family_id=family_id,
             evaluation_hash=campaign["evaluation_hash"],
-            attempt=attempt,
-            workspace_name=candidate_dir.name,
+            family_id=family_id,
+            task=task_prompt,
+            workspace=candidate_dir,
         )
+        calls_made += int(attempt.exit_code is not None)
         if attempt.status is not Status.SUCCESS:
             return self._handle_provider_failure(
                 attempt,
@@ -678,7 +823,7 @@ class CampaignWorkflow:
         self._acknowledge_instructions(instruction_ids)
         agent_summary = attempt.result.summary
 
-        # 3. Verify workspace safety (no symlinks, escapes, or out-of-scope files) and hash source.
+        # 5. Verify workspace safety (no symlinks, hardlinks, escapes, or out-of-scope files).
         try:
             verified = verify_candidate_workspace(
                 candidate_dir,
@@ -687,6 +832,7 @@ class CampaignWorkflow:
                 parent_hash=incumbent_hash,
             )
         except (WorkspaceSecurityError, ValueError) as error:
+            self.stalled_trials += 1
             with self.store.write():
                 self.store.event(
                     self.campaign_id,
@@ -700,15 +846,20 @@ class CampaignWorkflow:
                 incumbent_hash=incumbent_hash,
                 incumbent_score=incumbent_score,
                 calls_made=calls_made,
+                strategy_action=strategy_action,
+                used_designer=used_designer,
                 agent_summary=agent_summary,
             )
 
-        # 4. Evaluate candidate deterministically against incumbent via evaluation.py / runner.py.
+        # 6. Evaluate candidate deterministically against incumbent via evaluation.py / runner.py.
         paired = self.evaluator.evaluate_pair(incumbent_source, verified.source)
         return self._commit_evaluation(
             incumbent_hash=incumbent_hash,
             incumbent_score=incumbent_score,
             family_id=family_id,
+            coding_role=coding_role,
+            strategy_action=strategy_action,
+            used_designer=used_designer,
             agent_summary=agent_summary,
             candidate_dir=candidate_dir,
             candidate_source=verified.source,
@@ -723,6 +874,9 @@ class CampaignWorkflow:
         incumbent_hash: str,
         incumbent_score: float | int | None,
         family_id: str,
+        coding_role: Role,
+        strategy_action: str | None,
+        used_designer: bool,
         agent_summary: str,
         candidate_dir: Path,
         candidate_source: CandidateSource,
@@ -741,6 +895,8 @@ class CampaignWorkflow:
         now = self.store.now()
         input_data = {
             "hypothesis": agent_summary[:512],
+            "strategy_action": strategy_action,
+            "used_designer": used_designer,
             "workspace_hash": workspace_hash,
             "candidate_hash": candidate_hash,
         }
@@ -806,7 +962,7 @@ class CampaignWorkflow:
                 (
                     eval_job_id,
                     self.campaign_id,
-                    str(self.agent_role),
+                    str(coding_role),
                     incumbent_hash,
                     digest({"job_id": eval_job_id, "input": input_data}),
                     family_id,
@@ -844,6 +1000,7 @@ class CampaignWorkflow:
             )
 
         if promoted:
+            self.stalled_trials = 0
             return StepOutcome(
                 status="promoted",
                 reason="promoted",
@@ -852,8 +1009,11 @@ class CampaignWorkflow:
                 candidate_hash=candidate_hash,
                 candidate_score=challenger_score,
                 calls_made=calls_made,
+                strategy_action=strategy_action,
+                used_designer=used_designer,
                 agent_summary=agent_summary,
             )
+        self.stalled_trials += 1
         return StepOutcome(
             status="kept_incumbent",
             reason=reason,
@@ -862,6 +1022,8 @@ class CampaignWorkflow:
             candidate_hash=candidate_hash,
             candidate_score=challenger_score,
             calls_made=calls_made,
+            strategy_action=strategy_action,
+            used_designer=used_designer,
             agent_summary=agent_summary,
         )
 

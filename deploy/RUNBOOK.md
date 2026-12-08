@@ -167,10 +167,11 @@ Once the official problem statement, input format, validator, and scorer are pub
 2. **Implement a `CandidateEvaluator` adapter** (matching `challenge_lab.workflow.CandidateEvaluator` in `src/challenge_lab/workflow.py`):
    - Freeze development and protected validation suites (analogous to `FrozenSuite` in `src/challenge_lab/evaluation.py`) with exact input hashes and official scoring rules.
    - Compile/execute candidates inside `DockerRunner` (never on the host) and return `EvaluationResult` / `PairedEvaluation` with the official comparison rule.
-3. **Seed the baseline and campaign**:
+3. **Seed the baseline, role prompts, and campaign**:
    - Store the verified spec hash and frozen evaluation manifest hash in `Store.create_campaign(..., synthetic=False)`.
+   - Customize role instructions in `prompts/strategist.md` (Neon, `--mode plan`), `prompts/designer.md` (Carbon, `--mode plan`), and `prompts/implementer.md` (Implementer, `--mode accept-edits`) if needed for the problem domain.
    - Pass the problem summary and `entrypoint` (e.g., `solver.py` or `main.cpp`) into `CampaignWorkflow` and call `bootstrap_baseline(...)`.
-   - Each iteration copies the incumbent into a fresh isolated directory, invokes unmodified `agy --print <task> --sandbox --mode accept-edits --settings <settings> --disable-slash-commands`, verifies workspace safety & source hash, and scores deterministically in Docker.
+   - Each iteration copies the incumbent into a fresh isolated directory, runs Neon (`--mode plan`) and optionally Carbon (`--mode plan` on `EXPLORE` or stall), then invokes unmodified `agy --print <task> --sandbox --mode accept-edits --settings <settings> --disable-slash-commands`, verifies workspace safety & source hash, and scores deterministically in Docker.
 4. **Run supervised first, then autonomous**:
    - Start with `--campaign <official-id>` in `paused` mode, verify `status` and `provider_budget` limits (`update_limits`), run one cycle in `supervised` mode, confirm candidate promotion and budget accounting, then switch to `autonomous` (`set-mode autonomous`).
    - Use `export` (`export_best`) to extract the winning `source` + `manifest.json` and submit manually on Codeforces.
