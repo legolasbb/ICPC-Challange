@@ -23,8 +23,8 @@ jobs:
           python-version: "3.13"
           enable-cache: false
       - run: make setup
-      - run: make check
-      - run: make test
+      - run: make verify
+      - run: make demo
       - name: Exercise the offline CLI
         run: |
           uv run --locked challenge-lab validate-config config/example.toml

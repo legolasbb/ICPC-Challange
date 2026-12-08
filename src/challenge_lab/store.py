@@ -120,6 +120,17 @@ class Store:
             raise ControlError("not_found", "campaign configuration not found")
         return json.loads(row["limits"]), json.loads(row["models"])
 
+    def campaign_usage(self, campaign_id: str, *, excluding_attempt: str | None = None) -> Row:
+        return self.row(
+            "SELECT count(*) FILTER (WHERE jobs.kind IN ('local', 'restore', 'compare')) AS trials,"
+            " count(*) FILTER (WHERE jobs.kind IN ('provider', 'review')) AS calls,"
+            " coalesce(sum(reserved_wall_seconds), 0) AS reserved_wall_seconds"
+            " FROM attempts JOIN jobs ON jobs.id = attempts.job_id WHERE jobs.campaign_id = ?"
+            " AND attempts.usage_status != 'not_launched' AND attempts.id IS NOT ?",
+            campaign_id,
+            excluding_attempt,
+        )
+
     def save_config(
         self, campaign_id: str, revision: int, limits: dict[str, int], models: dict[str, str]
     ) -> None:
@@ -148,6 +159,7 @@ class Store:
         families: tuple[str, ...],
         synthetic: bool = False,
         baseline: bytes | None = None,
+        limits: dict[str, int] | None = None,
     ) -> None:
         require_identifier(campaign_id, "campaign_id")
         require_hash(spec_hash, "spec_hash")
@@ -178,7 +190,7 @@ class Store:
                 "INSERT INTO families(campaign_id, id) VALUES (?, ?)",
                 [(campaign_id, family) for family in (*families, "controller:maintenance")],
             )
-            self.save_config(campaign_id, 0, DEFAULT_LIMITS, {})
+            self.save_config(campaign_id, 0, {**DEFAULT_LIMITS, **(limits or {})}, {})
             if baseline_hash is not None and baseline is not None:
                 self.register_artifact(baseline_hash, len(baseline))
                 self.db.execute(

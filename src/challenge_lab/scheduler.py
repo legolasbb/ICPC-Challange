@@ -16,7 +16,13 @@ from pathlib import Path
 from uuid import uuid4
 
 from ._wire import check_fields, load_json, require_integer
-from .actions import MAINTENANCE_FAMILY, add_job, apply_pending, set_job_cancelled
+from .actions import (
+    MAINTENANCE_FAMILY,
+    WORKFLOW_PROPOSAL_KIND,
+    add_job,
+    apply_pending,
+    set_job_cancelled,
+)
 from .artifacts import atomic_file, sync_directory
 from .contracts import CampaignMode, Role, _read_time
 from .control import ControlError, unsupported_worker_limits, utc_text
@@ -162,15 +168,7 @@ class Scheduler:
         return "runner_unavailable"
 
     def usage(self, campaign_id: str, *, excluding_attempt: str | None = None) -> Row:
-        return self.store.row(
-            "SELECT count(*) FILTER (WHERE jobs.kind IN ('local', 'restore', 'compare')) AS trials,"
-            " count(*) FILTER (WHERE jobs.kind IN ('provider', 'review')) AS calls,"
-            " coalesce(sum(reserved_wall_seconds), 0) AS reserved_wall_seconds"
-            " FROM attempts JOIN jobs ON jobs.id = attempts.job_id WHERE jobs.campaign_id = ?"
-            " AND attempts.usage_status != 'not_launched' AND attempts.id IS NOT ?",
-            campaign_id,
-            excluding_attempt,
-        )
+        return self.store.campaign_usage(campaign_id, excluding_attempt=excluding_attempt)
 
     def _job_block(
         self, job: Row, campaign: Row, limits: dict, usage: Row, timeout: int
@@ -207,8 +205,9 @@ class Scheduler:
     def _queued(self, campaign_id: str):
         return self.store.db.execute(
             JOB_GATE_QUERY + "WHERE jobs.campaign_id = ? "
-            "AND jobs.state = 'queued' ORDER BY jobs.priority DESC, jobs.sequence",
-            (campaign_id,),
+            "AND jobs.state = 'queued' AND jobs.kind != ? "
+            "ORDER BY jobs.priority DESC, jobs.sequence",
+            (campaign_id, WORKFLOW_PROPOSAL_KIND),
         )
 
     def next_work(self, campaign: Row) -> tuple[Row | None, str | None]:
@@ -626,7 +625,7 @@ class Scheduler:
             else:
                 self._launch_claimed(attempt, job["id"], workspace, lock)
 
-    def tick(self) -> None:
+    def tick(self, *, active_provider_job: str | None = None) -> None:
         now = self.store.now()
         if (
             self.heartbeat is None
@@ -648,7 +647,8 @@ class Scheduler:
             apply_pending(self.store)
         active = self.active_job()
         if active is not None:
-            self._recover_or_monitor(active)
+            if active["id"] != active_provider_job:
+                self._recover_or_monitor(active)
         elif not self.stopping:
             claimed = self._claim()
             if claimed is not None:

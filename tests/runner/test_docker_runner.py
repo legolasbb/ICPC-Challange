@@ -138,3 +138,18 @@ print(json.dumps(case, sort_keys=True))
                 self.assertEqual(json.loads(received.stdout), case)
                 self.assertNotIn(b"host-only-canary", received.stdout + received.stderr)
             self.assertEqual(protected_path.read_bytes(), b'{"case":"protected fixture"}')
+
+    def test_docker_candidate_evaluator_scores_improvement_and_rejects_broken_build(self) -> None:
+        from challenge_lab.workflow import DockerCandidateEvaluator
+
+        suite = freeze_suite("toy-wf", [CaseDefinition(Stage.SMOKE, 42, 5, 2)], self.resources)
+        evaluator = DockerCandidateEvaluator(suite, self.runner)
+        base_eval = evaluator.evaluate_baseline(ToyFixture.BASELINE.source)
+        self.assertEqual(base_eval.aggregate, 97)
+
+        improved = evaluator.evaluate_pair(ToyFixture.BASELINE.source, ToyFixture.CHALLENGER.source)
+        self.assertEqual(improved.comparison.decision, Decision.IMPROVED)
+        self.assertEqual(improved.challenger.aggregate, 177)
+
+        broken = evaluator.evaluate_pair(ToyFixture.BASELINE.source, CandidateSource(b"def bad("))
+        self.assertEqual(broken.comparison.decision, Decision.INVALID_CHALLENGER)

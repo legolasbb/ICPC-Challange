@@ -141,10 +141,30 @@ class AdapterTests(unittest.TestCase):
         self.assertNotIn("synthetic-refresh", attempt.redacted_stderr)
         self.assertNotIn("example.invalid", attempt.redacted_stderr)
         self.assertEqual(self.attempts, [attempt])
-        self.assertEqual(self.commands(), ["--version", "--help", "models", "/usage", "inference"])
+        self.assertEqual(self.commands(), ["--version", "--help", "models", "usage", "inference"])
         self.assertTrue(all(not event["api_credentials"] for event in self.events()))
+        inference_event = self.events()[-1]
+        self.assertEqual(inference_event["mode"], "plan")
+        self.assertEqual(inference_event["effort"], "high")
+        self.assertEqual(inference_event["settings"], str(self.settings))
         self.assertIs(self.provider.run_attempt(self.job()).status, BudgetReason.DUPLICATE)
         self.assertEqual(self.commands().count("inference"), 1)
+
+    def test_implementer_uses_accept_edits_mode_in_isolated_workspace(self) -> None:
+        self.ready()
+        with tempfile.TemporaryDirectory() as isolated:
+            isolated_dir = Path(isolated)
+            (isolated_dir / "trace.jsonl").touch()
+            attempt = self.provider.run_attempt(
+                self.job(10, Role.IMPLEMENTER), workspace=isolated_dir
+            )
+            self.assertIs(attempt.status, Status.SUCCESS)
+            isolated_events = [
+                json.loads(line) for line in (isolated_dir / "trace.jsonl").read_text().splitlines()
+            ]
+            self.assertEqual(len(isolated_events), 1)
+            self.assertEqual(isolated_events[0]["mode"], "accept-edits")
+            self.assertNotIn("effort", isolated_events[0])
 
     def test_preflight_separately_gates_policy_credits_version_and_flags(self) -> None:
         self.assertIs(self.provider.run_attempt(self.job()).status, Status.PREFLIGHT_REQUIRED)
@@ -187,7 +207,7 @@ class AdapterTests(unittest.TestCase):
                 self.assertIs(self.provider.run(self.job()).status, ResultStatus.BLOCKED)
                 with self.assertRaises(PreflightError):
                     self.provider.refresh_usage()
-        self.assertEqual(self.commands(), ["--version", "--help", "models", "/usage"])
+        self.assertEqual(self.commands(), ["--version", "--help", "models", "usage"])
 
     def test_expired_deadline_never_reserves_or_launches(self) -> None:
         self.ready()
@@ -504,3 +524,38 @@ class BudgetStorageTests(unittest.TestCase):
             "fixture@example.invalid",
         ):
             self.assertNotIn(value, sanitized)
+
+    def test_parse_usage_json_accepts_valid_shapes_and_fails_closed_on_invalid(self) -> None:
+        dict_payload = json.dumps(
+            {
+                "pools": {
+                    "shared": {"remaining": 12, "resets_at": "2050-01-01T04:00:00Z"},
+                    "expired": {"remaining": 5, "resets_at": "2050-01-01T00:00:00Z"},
+                }
+            }
+        )
+        snap = parse_usage(dict_payload, NOW)
+        self.assertEqual(set(snap.quotas), {"shared"})
+        self.assertEqual(snap.quotas["shared"].remaining, 12)
+
+        list_payload = json.dumps(
+            {
+                "quotas": [
+                    {"name": "hydrogen", "calls_remaining": 7, "reset_at": "2050-01-01T02:00:00Z"}
+                ]
+            }
+        )
+        list_snap = parse_usage(list_payload, NOW)
+        self.assertEqual(set(list_snap.quotas), {"hydrogen"})
+        self.assertEqual(list_snap.quotas["hydrogen"].remaining, 7)
+
+        for bad in (
+            json.dumps(
+                {"pools": [{"name": "a", "remaining": 1, "resets_at": "2050-01-01T02:00:00Z"}] * 2}
+            ),
+            json.dumps({"pools": {"a": {"remaining": True, "resets_at": "2050-01-01T02:00:00Z"}}}),
+            json.dumps({"note": "unknown quota format"}),
+            "{invalid json",
+        ):
+            with self.subTest(bad=bad):
+                self.assertEqual(dict(parse_usage(bad, NOW).quotas), {})

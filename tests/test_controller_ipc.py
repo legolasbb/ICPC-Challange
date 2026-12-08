@@ -14,7 +14,9 @@ from test_controller import initialize
 
 from challenge_lab._wire import MAX_MESSAGE_BYTES, ContractError, dump_json
 from challenge_lab.control import ControlError, utc_text
+from challenge_lab.evaluation import ToyFixture
 from challenge_lab.ipc import Endpoint
+from challenge_lab.offline_workflow import OfflineWorkflow
 from challenge_lab.store import Store
 
 
@@ -35,7 +37,11 @@ class ControllerSocketTests(unittest.IsolatedAsyncioTestCase):
                 if error.errno not in {errno.EACCES, errno.EPERM}:
                     raise
                 self.named_socket = False
-        service = self.endpoint.serve(self.stop) if self.named_socket else self.drive_scheduler()
+        service = (
+            self.endpoint.serve(self.stop)
+            if self.named_socket
+            else self.endpoint._serve_ticks(self.stop)
+        )
         self.server = asyncio.create_task(service)
         self.addAsyncCleanup(self.stop_server)
         if self.named_socket:
@@ -45,12 +51,6 @@ class ControllerSocketTests(unittest.IsolatedAsyncioTestCase):
                         self.server.result()
                     await asyncio.sleep(0.01)
             self.assertEqual(self.socket.stat().st_mode & 0o777, 0o600)
-
-    async def drive_scheduler(self):
-        # Restricted hosts can still exercise peer credentials and real socket framing.
-        while not self.stop.is_set():
-            self.endpoint.scheduler.tick()
-            await asyncio.sleep(0.03)
 
     async def stop_server(self):
         self.stop.set()
@@ -101,10 +101,10 @@ class ControllerSocketTests(unittest.IsolatedAsyncioTestCase):
             body.setdefault("campaign_id", "toy")
         return await self.exchange(operation=operation, **body)
 
-    async def command(self, action, payload):
-        current = await self.call("snapshot")
+    async def command(self, action, payload, *, campaign_id="toy"):
+        current = await self.call("snapshot", campaign_id=campaign_id)
         accepted = await self.exchange(
-            campaign_id="toy",
+            campaign_id=campaign_id,
             expected_revision=current["revision"],
             action=action,
             payload=payload,
@@ -112,11 +112,41 @@ class ControllerSocketTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(accepted["state"], "accepted")
         async with asyncio.timeout(3):
             while True:
-                result = await self.call("receipt", command_id=accepted["request_id"])
+                result = await self.call(
+                    "receipt", campaign_id=campaign_id, command_id=accepted["request_id"]
+                )
                 if result["state"] != "accepted":
                     self.assertEqual(result["state"], "applied", result)
                     return result
                 await asyncio.sleep(0.02)
+
+    async def test_hard_stop_applies_while_fake_provider_is_running(self):
+        campaign = "workflow"
+        offline = OfflineWorkflow(self.store, campaign)
+        self.endpoint.workflow = offline
+        fixture_path = offline.trace_path.with_name("fake_script.json")
+        fixture = json.loads(fixture_path.read_text())
+        fixture["responses"][0]["delay_seconds"] = 2
+        fixture_path.write_text(json.dumps(fixture))
+
+        await self.command("set_mode", {"mode": "autonomous"}, campaign_id=campaign)
+        async with asyncio.timeout(3):
+            while '"inference"' not in offline.trace_path.read_text():
+                await asyncio.sleep(0.01)
+
+        await self.command("hard_stop", {"confirmation": True}, campaign_id=campaign)
+        paused = await self.call("snapshot", campaign_id=campaign)
+        self.assertEqual(paused["mode"], "paused")
+        self.assertEqual(paused["current_job"]["state"], "running")
+
+        async with asyncio.timeout(3):
+            while paused["current_job"] is not None:
+                await asyncio.sleep(0.02)
+                paused = await self.call("snapshot", campaign_id=campaign)
+        self.assertEqual(paused["usage"]["calls"], 1)
+        self.assertEqual(paused["usage"]["trials"], 0)
+        self.assertEqual(paused["score_provenance"]["hash"], ToyFixture.BASELINE.source.source_hash)
+        self.assertEqual(offline.trace_path.read_text().count('"inference"'), 1)
 
     def test_derives_actor_from_peer_and_rejects_forged_credentials(self):
         message = {

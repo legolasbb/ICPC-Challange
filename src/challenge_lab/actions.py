@@ -11,6 +11,7 @@ from .control import Action, ControlError, unsupported_worker_limits, utc_text
 from .store import Row, Store, digest, json_text
 
 MAINTENANCE_FAMILY = "controller:maintenance"
+WORKFLOW_PROPOSAL_KIND = "workflow"
 
 
 def campaign_item(store: Store, table: str, campaign_id: str, key: str, value: str) -> Row:
@@ -35,6 +36,7 @@ def add_job(
     parent_job_id: str | None = None,
     attempt_limit: int = 2,
     attempt_number: int = 1,
+    max_calls: int | None = None,
 ) -> str:
     campaign_id = campaign["id"]
     job_id = uuid4().hex
@@ -88,7 +90,7 @@ def add_job(
         "output_limit": limits["max_output_bytes"],
         "attempt_limit": attempt_limit,
         "attempt_number": attempt_number,
-        "max_calls": int(kind in {"provider", "review"}),
+        "max_calls": int(kind in {"provider", "review"}) if max_calls is None else max_calls,
     }
     store.db.execute(
         "INSERT INTO approvals(id, campaign_id, job_id, hash, bound_scope, created_at) "
@@ -99,11 +101,10 @@ def add_job(
     return job_id
 
 
-def set_job_cancelled(store: Store, job: Row) -> None:
+def set_job_cancelled(store: Store, job: Row, *, reason: str = "cancelled") -> None:
     store.db.execute(
-        "UPDATE jobs SET state = 'cancelled', reason = 'cancelled', lease_expiry = NULL "
-        "WHERE id = ?",
-        (job["id"],),
+        "UPDATE jobs SET state = 'cancelled', reason = ?, lease_expiry = NULL WHERE id = ?",
+        (reason, job["id"]),
     )
     store.db.execute(
         "UPDATE approvals SET state = 'cancelled' WHERE job_id = ? "
@@ -166,7 +167,11 @@ def _cancel(store: Store, campaign_id: str, job_id: str) -> dict:
 
 def _retry(store: Store, campaign: Row, job_id: str) -> dict:
     job = campaign_item(store, "jobs", campaign["id"], "id", job_id)
-    if job["state"] not in {"failed", "timed_out", "cancelled"}:
+    if job["kind"] == WORKFLOW_PROPOSAL_KIND or job["state"] not in {
+        "failed",
+        "timed_out",
+        "cancelled",
+    }:
         raise ControlError("job_not_retryable", "job cannot be retried in its current state")
     attempt = store.row("SELECT * FROM attempts WHERE job_id = ?", job_id)
     if attempt is not None and attempt["usage_status"] not in {"local", "not_launched"}:
@@ -422,6 +427,13 @@ def apply_action(store: Store, campaign: Row, command: Row) -> dict:
                     raise ControlError("model_unavailable", "model not discovered for this role")
                 models[data["role"]] = data["model_id"]
             store.save_config(campaign_id, campaign["revision"] + 1, limits, models)
+            if store.campaign(campaign_id)["config_hash"] != campaign["config_hash"]:
+                stale = store.db.execute(
+                    "SELECT * FROM jobs WHERE campaign_id = ? AND kind = ? AND state = 'queued'",
+                    (campaign_id, WORKFLOW_PROPOSAL_KIND),
+                ).fetchall()
+                for proposal in stale:
+                    set_job_cancelled(store, proposal, reason="approval_scope_changed")
         case Action.ADD_NOTE | Action.SET_NOTE_STATUS:
             return _note(store, campaign_id, command, data)
         case Action.DRAIN:

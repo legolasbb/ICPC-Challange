@@ -14,6 +14,7 @@ from .artifacts import atomic_file
 from .contracts import CampaignMode
 from .control import Action, ControlError
 from .ipc import Endpoint, request
+from .offline_workflow import OfflineWorkflow
 from .store import Store, digest, json_text
 from .synthetic_worker import SOURCE_FORMAT
 
@@ -22,7 +23,11 @@ def register(commands: argparse._SubParsersAction) -> None:
     serve = commands.add_parser("serve", help="Run the local controller")
     serve.add_argument("--state-dir", type=Path, required=True)
     serve.add_argument("--socket", type=Path, required=True)
-    serve.add_argument("--synthetic", action="store_true", help="Initialize a synthetic campaign")
+    runtime = serve.add_mutually_exclusive_group()
+    runtime.add_argument("--synthetic", action="store_true", help="Initialize a synthetic campaign")
+    runtime.add_argument(
+        "--fake-workflow", action="store_true", help="Run the persistent offline toy campaign"
+    )
     serve.add_argument("--campaign", default="toy")
     serve.add_argument("--dashboard-uid", type=int)
     serve.add_argument("--socket-gid", type=int)
@@ -32,6 +37,7 @@ def register(commands: argparse._SubParsersAction) -> None:
         "readiness",
         "pause",
         "resume",
+        "set-mode",
         "drain",
         "stop",
         "replay",
@@ -44,11 +50,13 @@ def register(commands: argparse._SubParsersAction) -> None:
         subcommand.add_argument("--socket", type=Path, required=True)
         if name not in {"health", "readiness"}:
             subcommand.add_argument("--campaign", default="toy")
-        if name in {"pause", "resume", "drain", "stop", "command", "export"}:
+        if name in {"pause", "resume", "set-mode", "drain", "stop", "command", "export"}:
             subcommand.add_argument("--revision", type=int)
             subcommand.add_argument("--request-id")
         if name == "resume":
             subcommand.add_argument("mode", choices=[m for m in CampaignMode if m != "paused"])
+        if name == "set-mode":
+            subcommand.add_argument("mode", choices=list(CampaignMode))
         if name == "stop":
             subcommand.add_argument("--confirm", action="store_true", required=True)
         if name in {"page", "replay"}:
@@ -82,12 +90,14 @@ def _serve(args: argparse.Namespace) -> None:
                 )
             elif not current["synthetic"]:
                 raise ControlError("campaign_exists", "campaign ID is already bound")
+        workflow = OfflineWorkflow(store, args.campaign) if args.fake_workflow else None
         asyncio.run(
             Endpoint(
                 store,
                 args.socket.absolute(),
                 dashboard_uid=args.dashboard_uid,
                 socket_gid=args.socket_gid,
+                workflow=workflow,
             ).serve()
         )
 
@@ -181,7 +191,7 @@ def run(args: argparse.Namespace) -> dict | None:
             )
         case "pause":
             return _submit(args, Action.SET_MODE, {"mode": "paused"})
-        case "resume":
+        case "resume" | "set-mode":
             return _submit(args, Action.SET_MODE, {"mode": args.mode})
         case "drain":
             return _submit(args, Action.DRAIN, {})
