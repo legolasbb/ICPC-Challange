@@ -336,3 +336,151 @@ elif args[0] == "--print":
                     self.assertIsNotNone(res2.reconciled_pending_id)
                 finally:
                     worker.stop()
+
+    def test_implementer_gets_double_step_timeout(self) -> None:
+        import json
+        import sys
+        import time
+        from datetime import timedelta
+
+        from challenge_lab.antigravity import ModelBinding
+        from challenge_lab.clock import SystemClock
+        from challenge_lab.contracts import CampaignMode, Role
+        from challenge_lab.fake_provider import FAKE_AGY_VERSION
+        from challenge_lab.icpc_live import (
+            DEFAULT_ICPC_PROMPTS,
+            _AsyncStepWorker,
+            _bootstrap_cpp_baseline,
+            _build_step_request,
+            _commit_step_result,
+        )
+        from challenge_lab.provider_budget import PoolPolicy
+        from challenge_lab.store import Store
+
+        suite = build_routing_suite("quick")
+        baseline = CandidateSource(DEFAULT_BASELINE_CPP.read_bytes())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            provider_ws = root / "provider"
+            provider_ws.mkdir(mode=0o700)
+            settings_path = provider_ws / "settings.json"
+            settings_path.write_text('{"useG1Credits": false}\n', encoding="utf-8")
+            log_file = provider_ws / "timeouts.json"
+
+            fake_cli = provider_ws / "record_timeout.py"
+            fake_cli.write_text(
+                f"""\
+import json, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+log_file = Path({str(log_file)!r})
+
+if args[0] == "--version":
+    print({FAKE_AGY_VERSION!r})
+elif args[0] == "--help":
+    print(
+        "--print --model --output-format --mode --sandbox "
+        "--print-timeout --settings --effort --disable-slash-commands"
+    )
+elif args[0] == "models":
+    print("fixture-neon\\nfixture-hydrogen")
+elif args[0] == "usage":
+    pool = {{"remaining": 10, "resets_at": "2050-01-01T04:00:00Z"}}
+    print(json.dumps({{"pools": {{"shared": pool, "implementer": pool}}}}))
+elif args[0] == "--print":
+    model = args[args.index("--model") + 1]
+    pt = args[args.index("--print-timeout") + 1]
+    seen = json.loads(log_file.read_text()) if log_file.exists() else []
+    seen.append({{"model": model, "print_timeout": pt}})
+    log_file.write_text(json.dumps(seen))
+    response = "ACTION: REFINE\\nBRIEF: ok" if model == "fixture-neon" else "done"
+    print(json.dumps({{
+        "status": "SUCCESS",
+        "model": model,
+        "response": response,
+        "conversation_id": f"c-{{len(seen)}}",
+        "usage": {{"input_tokens": 10, "output_tokens": 5}},
+    }}))
+""",
+                encoding="utf-8",
+            )
+
+            clock = SystemClock()
+            with Store(state_dir, clock=clock) as store:
+                store.create_campaign(
+                    "icpc:timeout-test",
+                    spec_hash="a" * 64,
+                    evaluation_hash=suite.manifest_hash,
+                    deadline=clock.now() + timedelta(hours=1),
+                    families=("cpp",),
+                    synthetic=False,
+                )
+                evaluator = RoutingEvaluator(suite, LocalCppRunner(), time_limit_seconds=5.0)
+                _bootstrap_cpp_baseline(store, "icpc:timeout-test", evaluator, baseline)
+                with store.write():
+                    store.db.execute(
+                        "UPDATE campaigns SET mode = 'autonomous' WHERE id = 'icpc:timeout-test'"
+                    )
+
+                req = _build_step_request(store, "icpc:timeout-test", 0)
+                assert req is not None
+
+                worker = _AsyncStepWorker(
+                    budget_db_path=state_dir / "provider_budget.sqlite3",
+                    worker_command=(sys.executable, str(fake_cli)),
+                    worker_workspace=provider_ws,
+                    agy_version=FAKE_AGY_VERSION,
+                    agy_settings=settings_path,
+                    role_models={
+                        Role.ORCHESTRATOR: ModelBinding("fixture-neon", "shared"),
+                        Role.IMPLEMENTER: ModelBinding("fixture-hydrogen", "implementer"),
+                    },
+                    pool_policies={
+                        "shared": PoolPolicy(10, 0),
+                        "implementer": PoolPolicy(10, 0),
+                    },
+                    evaluator=evaluator,
+                    mode_getter=lambda: CampaignMode.AUTONOMOUS,
+                    prompts_dir=DEFAULT_ICPC_PROMPTS,
+                    step_timeout_seconds=15,
+                )
+                worker.start()
+                try:
+                    worker.submit(req)
+                    res = None
+                    progress = []
+                    deadline = time.monotonic() + 20.0
+                    while res is None and time.monotonic() < deadline:
+                        progress.extend(worker.poll_progress())
+                        res = worker.poll_result()
+                        time.sleep(0.02)
+                    progress.extend(worker.poll_progress())
+                    self.assertIsNotNone(res)
+                    assert res is not None
+                    _commit_step_result(store, "icpc:timeout-test", res, 15)
+                finally:
+                    worker.stop()
+
+                seen = json.loads(log_file.read_text())
+                self.assertEqual(len(seen), 2)
+                self.assertEqual(seen[0], {"model": "fixture-neon", "print_timeout": "15s"})
+                self.assertEqual(seen[1], {"model": "fixture-hydrogen", "print_timeout": "30s"})
+
+                starts = {
+                    ev.stage: ev.timeout_seconds
+                    for ev in progress
+                    if ev.event_type == "stage_start"
+                }
+                self.assertEqual(starts["strategist"], 15)
+                self.assertEqual(starts["implementer"], 30)
+
+                rows = store.db.execute(
+                    "SELECT j.role, a.timeout_seconds FROM jobs j "
+                    "JOIN attempts a ON a.job_id = j.id WHERE j.kind = 'provider'"
+                ).fetchall()
+                by_role = {row["role"]: row["timeout_seconds"] for row in rows}
+                self.assertEqual(by_role["orchestrator"], 15)
+                self.assertEqual(by_role["implementer"], 30)
