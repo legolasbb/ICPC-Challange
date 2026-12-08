@@ -1,8 +1,10 @@
 """Private loopback-only web dashboard communicating strictly with the controller Unix socket."""
 
 import argparse
+import base64
 import hmac
 import json
+import math
 import os
 import secrets
 import sys
@@ -11,6 +13,7 @@ from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from hashlib import sha256
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -159,6 +162,114 @@ def fetch_campaign_state(socket_path: Path, campaign_id: str) -> dict[str, Any]:
     }
 
 
+def _submit_and_wait(
+    socket_path: Path, campaign_id: str, action: Action, payload: dict[str, Any]
+) -> dict[str, Any]:
+    snap = request(socket_path, operation="snapshot", campaign_id=campaign_id)
+    receipt = request(
+        socket_path,
+        campaign_id=campaign_id,
+        expected_revision=snap["revision"],
+        action=action,
+        payload=payload,
+    )
+    deadline = time.monotonic() + 5.0
+    while receipt["state"] == "accepted" and time.monotonic() < deadline:
+        time.sleep(0.03)
+        receipt = request(
+            socket_path,
+            operation="receipt",
+            campaign_id=campaign_id,
+            command_id=receipt["request_id"],
+        )
+    if receipt["state"] != "applied":
+        reason = receipt.get("reason") or receipt["state"]
+        raise ControlError("command_failed", f"{action.value} did not apply: {reason}")
+    return receipt
+
+
+def export_candidate_source(
+    socket_path: Path, campaign_id: str, candidate_hash: str | None = None
+) -> tuple[str, bytes]:
+    """Export and SHA-256 verify the approved incumbent (or target) source via Unix socket."""
+    payload = {"candidate_hash": candidate_hash} if candidate_hash else {}
+    receipt = _submit_and_wait(socket_path, campaign_id, Action.EXPORT_BEST, payload)
+    result = receipt["result"]
+    data = bytearray()
+    while True:
+        chunk = request(
+            socket_path,
+            operation="export_chunk",
+            campaign_id=campaign_id,
+            export_id=result["export_id"],
+            part="source",
+            offset=len(data),
+        )
+        content = base64.b64decode(chunk["data"], validate=True)
+        if chunk["offset"] != len(data) or (not content and not chunk["done"]):
+            raise ControlError("invalid_response", "export chunks have invalid offsets")
+        data.extend(content)
+        if chunk["done"]:
+            break
+    source_hash = result["source_hash"]
+    if sha256(data).hexdigest() != source_hash:
+        raise ControlError("artifact_unavailable", "exported source hash mismatch")
+    return source_hash, bytes(data)
+
+
+def record_codeforces_feedback(
+    socket_path: Path,
+    campaign_id: str,
+    *,
+    score: float,
+    first_failed_test: str,
+    verdict: str,
+    candidate_hash: str | None,
+    notes: str,
+    send_directive: bool,
+) -> dict[str, Any]:
+    """Record live Codeforces score + first failed test as a note and optional agent directive."""
+    if not isinstance(score, (int, float)) or isinstance(score, bool) or not math.isfinite(score):
+        raise ValueError("score must be a finite number")
+    if score < 0 or score > 100000:
+        raise ValueError("score is out of valid range")
+    if candidate_hash is not None and not isinstance(candidate_hash, str):
+        raise ValueError("candidate_hash must be a string")
+    failed_clean = first_failed_test.strip()[:64] or "none"
+    verdict_clean = verdict.strip()[:64] or "reported"
+    notes_clean = notes.strip()[:800]
+    cand_label = (candidate_hash or "").strip()[:12] or "incumbent"
+    summary = (
+        f"[CF] candidate={cand_label} score={score:.4f} "
+        f"first_failed={failed_clean} verdict={verdict_clean}"
+    )
+    if notes_clean:
+        summary = f"{summary} | {notes_clean}"
+    note_receipt = _submit_and_wait(
+        socket_path,
+        campaign_id,
+        Action.ADD_NOTE,
+        {"text": summary[:2000], "status": "confirmed"},
+    )
+    directive_receipt = None
+    if send_directive:
+        directive_text = (
+            f"Codeforces submission feedback: {summary}. "
+            "Prioritize fixing the first failed test / verdict while improving total score."
+        )
+        directive_receipt = _submit_and_wait(
+            socket_path,
+            campaign_id,
+            Action.INSTRUCT,
+            {"priority": "directive", "text": directive_text[:2000]},
+        )
+    return {
+        "summary": summary,
+        "note_receipt": note_receipt,
+        "directive_receipt": directive_receipt,
+    }
+
+
 def _origin_is_allowed(origin: str | None, host_header: str | None, port: int) -> bool:
     allowed_hosts = {
         f"127.0.0.1:{port}",
@@ -264,7 +375,7 @@ class _DashboardHandler(BaseHTTPRequestHandler):
         if path == "/app.js":
             self._send_static("application/javascript; charset=utf-8", APP_JS)
             return
-        if path == "/api/action":
+        if path in {"/api/action", "/api/export", "/api/cf-feedback"}:
             self._send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "use POST for mutations"})
             return
         csrf = self.server.sessions.csrf_for(self._session_id())
@@ -331,6 +442,57 @@ class _DashboardHandler(BaseHTTPRequestHandler):
                     "Set-Cookie": "cl_session=; HttpOnly; SameSite=Strict; Max-Age=0; Path=/"
                 },
             )
+            return
+
+        if path == "/api/export":
+            try:
+                body = self._read_json_body()
+                cand_hash = body.get("candidate_hash")
+                if cand_hash is not None and not isinstance(cand_hash, str):
+                    raise ValueError("candidate_hash must be a string")
+                source_hash, source_bytes = export_candidate_source(
+                    self.server.config.socket_path,
+                    self.server.config.campaign_id,
+                    cand_hash or None,
+                )
+            except (ValueError, ContractError) as error:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                return
+            except (OSError, ControlError) as error:
+                self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(error)})
+                return
+            filename = f"solution-{source_hash[:12]}.cpp"
+            self.send_response(HTTPStatus.OK)
+            self._send_security_headers()
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+            self.send_header("X-Source-Hash", source_hash)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(source_bytes)))
+            self.end_headers()
+            self.wfile.write(source_bytes)
+            return
+
+        if path == "/api/cf-feedback":
+            try:
+                body = self._read_json_body()
+                result = record_codeforces_feedback(
+                    self.server.config.socket_path,
+                    self.server.config.campaign_id,
+                    score=body.get("score"),
+                    first_failed_test=str(body.get("first_failed_test") or ""),
+                    verdict=str(body.get("verdict") or ""),
+                    candidate_hash=body.get("candidate_hash"),
+                    notes=str(body.get("notes") or ""),
+                    send_directive=bool(body.get("send_directive", True)),
+                )
+            except (ValueError, ContractError) as error:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                return
+            except (OSError, ControlError) as error:
+                self._send_json(HTTPStatus.BAD_GATEWAY, {"error": str(error)})
+                return
+            self._send_json(HTTPStatus.OK, result)
             return
 
         if path == "/api/action":

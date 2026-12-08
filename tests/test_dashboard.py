@@ -281,3 +281,115 @@ class DashboardTests(unittest.TestCase):
             server.shutdown()
             snap = request(socket_path, operation="snapshot", campaign_id="toy")
             self.assertEqual(snap["mode"], "benchmark_only")
+
+    def test_export_solution_and_codeforces_feedback_endpoints(self) -> None:
+        from hashlib import sha256
+
+        with tempfile.TemporaryDirectory(prefix="cl-dash-cf-") as tmp:
+            socket_path, _ = self._start_controller(Path(tmp))
+            server = self._start_dashboard(socket_path)
+            port = server.bound_port
+
+            # GET is forbidden on both mutation/export endpoints.
+            status, _, _ = self._http(port, "GET", "/api/export")
+            self.assertEqual(status, 405)
+            status, _, _ = self._http(port, "GET", "/api/cf-feedback")
+            self.assertEqual(status, 405)
+
+            # Authenticate.
+            status, headers, raw = self._http(
+                port, "POST", "/api/login", body={"token": TEST_TOKEN}
+            )
+            self.assertEqual(status, 200)
+            cookie_pair = headers["set-cookie"].split(";", 1)[0]
+            csrf = json.loads(raw)["csrf_token"]
+
+            # Missing CSRF rejected on /api/export and /api/cf-feedback.
+            status, _, _ = self._http(
+                port, "POST", "/api/export", body={}, headers={"Cookie": cookie_pair}
+            )
+            self.assertEqual(status, 403)
+            status, _, _ = self._http(
+                port,
+                "POST",
+                "/api/cf-feedback",
+                body={"score": 100.0},
+                headers={"Cookie": cookie_pair},
+            )
+            self.assertEqual(status, 403)
+
+            # Valid POST /api/export returns SHA-256 verified baseline source attachment.
+            status, resp_headers, source_bytes = self._http(
+                port,
+                "POST",
+                "/api/export",
+                body={},
+                headers={"Cookie": cookie_pair, "X-CSRF-Token": csrf},
+            )
+            self.assertEqual(status, 200)
+            source_hash = resp_headers["x-source-hash"]
+            self.assertEqual(sha256(source_bytes).hexdigest(), source_hash)
+            self.assertIn(
+                f'attachment; filename="solution-{source_hash[:12]}.cpp"',
+                resp_headers["content-disposition"],
+            )
+            expected_baseline = json_text({"format": SOURCE_FORMAT, "score": 10}).encode()
+            self.assertEqual(source_bytes, expected_baseline)
+
+            # Invalid score rejected with 400.
+            status, _, _ = self._http(
+                port,
+                "POST",
+                "/api/cf-feedback",
+                body={"score": -5},
+                headers={"Cookie": cookie_pair, "X-CSRF-Token": csrf},
+            )
+            self.assertEqual(status, 400)
+
+            # Valid Codeforces feedback records confirmed [CF] note + active directive.
+            status, _, raw = self._http(
+                port,
+                "POST",
+                "/api/cf-feedback",
+                body={
+                    "candidate_hash": source_hash[:12],
+                    "score": 1423.5,
+                    "first_failed_test": "Test 7",
+                    "verdict": "TLE",
+                    "notes": "timeout on N=500",
+                    "send_directive": True,
+                },
+                headers={"Cookie": cookie_pair, "X-CSRF-Token": csrf},
+            )
+            self.assertEqual(status, 200)
+            payload = json.loads(raw)
+            self.assertIn("score=1423.5000", payload["summary"])
+            self.assertIn("first_failed=Test 7", payload["summary"])
+            self.assertEqual(payload["note_receipt"]["state"], "applied")
+            self.assertEqual(payload["directive_receipt"]["state"], "applied")
+
+            # Verify note and active Strategist directive appear in /api/state.
+            status, _, state_raw = self._http(
+                port, "GET", "/api/state", headers={"Cookie": cookie_pair}
+            )
+            self.assertEqual(status, 200)
+            state = json.loads(state_raw)
+            notes = state["pages"]["notes"]["items"]
+            insts = state["pages"]["instructions"]["items"]
+            self.assertTrue(
+                any(
+                    "[CF]" in n["text"]
+                    and "score=1423.5000" in n["text"]
+                    and "first_failed=Test 7" in n["text"]
+                    and n["status"] == "confirmed"
+                    for n in notes
+                )
+            )
+            self.assertTrue(
+                any(
+                    i["priority"] == "directive"
+                    and "first_failed=Test 7" in i["text"]
+                    and "TLE" in i["text"]
+                    for i in insts
+                )
+            )

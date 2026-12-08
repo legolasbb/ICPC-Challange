@@ -95,6 +95,7 @@ svg.chart { width: 100%; height: 180px; background: var(--chip); border-radius: 
       <span id="hdr-heartbeat" class="small mono"></span>
     </div>
     <div class="row">
+      <button id="btn-download" class="ok" type="button">Download Best Solution</button>
       <button id="btn-pause" class="warn" type="button">Pause</button>
       <button id="btn-cancel" class="danger hidden" type="button">Cancel Job</button>
       <button id="btn-stop" class="danger" type="button">Hard Stop</button>
@@ -120,6 +121,34 @@ svg.chart { width: 100%; height: 180px; background: var(--chip); border-radius: 
         <section class="card">
           <h2>Current Work</h2>
           <div id="current-work" class="small">Idle</div>
+        </section>
+
+        <section class="card">
+          <h2>Codeforces Submission &amp; Feedback</h2>
+          <p class="small" style="margin:0 0 10px">Download the latest verified solution, submit on Codeforces, and record the official score and first failed test so the agents prioritize fixing it.</p>
+          <form id="cf-feedback-form">
+            <div class="row" style="margin-bottom:8px">
+              <input id="cf-candidate" type="text" class="mono" placeholder="incumbent hash" style="width:130px" aria-label="Candidate hash">
+              <input id="cf-score" type="number" step="any" min="0" max="100000" placeholder="CF score (e.g. 1423.5)" required style="width:170px" aria-label="Codeforces score">
+              <input id="cf-failed-test" type="text" placeholder="First failed test (e.g. Test 7 or none)" style="flex:1;min-width:170px" aria-label="First failed test">
+              <select id="cf-verdict" aria-label="Verdict">
+                <option value="All passed">All passed</option>
+                <option value="WA / Invalid">WA / Invalid</option>
+                <option value="TLE">TLE</option>
+                <option value="MLE">MLE</option>
+                <option value="RE">RE</option>
+                <option value="Budget exceeded">Budget exceeded</option>
+                <option value="Other">Other</option>
+              </select>
+            </div>
+            <div class="row" style="margin-bottom:8px">
+              <input id="cf-notes" type="text" placeholder="Optional details (runtime, memory, failing case pattern)..." style="flex:1" aria-label="Codeforces feedback notes">
+            </div>
+            <div class="row" style="justify-content:space-between">
+              <label class="row small"><input id="cf-send-directive" type="checkbox" checked> Send as active Strategist directive</label>
+              <button type="submit" class="ok">Record CF Feedback</button>
+            </div>
+          </form>
         </section>
       </div>
 
@@ -198,6 +227,7 @@ APP_JS = """(() => {
   let lastState = null;
   let activeTab = "candidates";
   let pollTimer = null;
+  let lastAutoCandidateHash = "";
 
   const $ = (id) => document.getElementById(id);
 
@@ -225,10 +255,10 @@ APP_JS = """(() => {
   }
 
   function setWriteEnabled(enabled) {
-    for (const id of ["btn-pause", "btn-cancel", "btn-stop", "btn-set-mode", "btn-drain"]) {
+    for (const id of ["btn-download", "btn-pause", "btn-cancel", "btn-stop", "btn-set-mode", "btn-drain"]) {
       $(id).disabled = !enabled;
     }
-    for (const btn of document.querySelectorAll("#instruct-form button, #note-form button, .mut-btn")) {
+    for (const btn of document.querySelectorAll("#instruct-form button, #note-form button, #cf-feedback-form button, .mut-btn")) {
       btn.disabled = !enabled;
     }
   }
@@ -249,6 +279,49 @@ APP_JS = """(() => {
     const data = await resp.json();
     if (!resp.ok) throw new Error(data.error || ("HTTP " + resp.status));
     return data;
+  }
+
+  async function downloadSolution(candidateHash) {
+    try {
+      const headers = { "Content-Type": "application/json" };
+      if (csrfToken) headers["X-CSRF-Token"] = csrfToken;
+      const resp = await fetch("/api/export", {
+        method: "POST",
+        headers,
+        credentials: "same-origin",
+        body: JSON.stringify(candidateHash ? { candidate_hash: candidateHash } : {}),
+      });
+      if (resp.status === 401) {
+        show($("app-view"), false);
+        show($("login-view"), true);
+        if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+        return;
+      }
+      if (!resp.ok) {
+        let msg = "HTTP " + resp.status;
+        try {
+          const errData = await resp.json();
+          if (errData && errData.error) msg = errData.error;
+        } catch (_) {}
+        throw new Error(msg);
+      }
+      const disp = resp.headers.get("Content-Disposition") || "";
+      const match = /filename="([^"]+)"/.exec(disp);
+      const filename = match ? match[1] : "solution.cpp";
+      const sourceHash = resp.headers.get("X-Source-Hash") || "";
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setFeedback("Downloaded " + filename + (sourceHash ? " (sha256 " + sourceHash.slice(0, 12) + ")" : ""), false);
+    } catch (err) {
+      setFeedback("Download failed: " + err.message, true);
+    }
   }
 
   async function submitAction(action, payload) {
@@ -386,6 +459,12 @@ APP_JS = """(() => {
     setWriteEnabled(true);
 
     const inc = s.score_provenance;
+    const incShort = inc && inc.hash ? inc.hash.slice(0, 12) : "";
+    const cfCand = $("cf-candidate");
+    if (cfCand && document.activeElement !== cfCand && (!cfCand.value || cfCand.value === lastAutoCandidateHash)) {
+      cfCand.value = incShort;
+      lastAutoCandidateHash = incShort;
+    }
     renderMetrics($("score-metrics"), [
       ["Incumbent Score", inc && inc.raw_score !== null ? inc.raw_score : "none"],
       ["Incumbent Hash", inc ? inc.hash.slice(0, 12) : "none"],
@@ -455,13 +534,19 @@ APP_JS = """(() => {
     const pages = data.pages || {};
     const cands = (pages.candidates && pages.candidates.items) || [];
     renderChart(cands);
-    renderTable($("tab-candidates"), ["Hash", "Score", "Valid", "Approved", "Parents"], cands.map((c) => [
-      makeEl("span", c.hash.slice(0, 12), "mono"),
-      c.raw_score,
-      c.validated ? "yes" : "no",
-      c.approved ? "yes" : "no",
-      (c.parents || []).map((p) => p.slice(0, 8)).join(", ") || "baseline",
-    ]));
+    renderTable($("tab-candidates"), ["Hash", "Score", "Valid", "Approved", "Parents", "Action"], cands.map((c) => {
+      const dl = c.approved
+        ? (() => { const b = makeEl("button", "Download", "mut-btn ok"); b.type = "button"; b.onclick = () => downloadSolution(c.hash); return b; })()
+        : "-";
+      return [
+        makeEl("span", c.hash.slice(0, 12), "mono"),
+        c.raw_score,
+        c.validated ? "yes" : "no",
+        c.approved ? "yes" : "no",
+        (c.parents || []).map((p) => p.slice(0, 8)).join(", ") || "baseline",
+        dl,
+      ];
+    }));
 
     const exps = (pages.experiments && pages.experiments.items) || [];
     renderTable($("tab-experiments"), ["ID", "Kind", "Family", "State", "Reason", "Hypothesis"], exps.map((e) => [
@@ -524,6 +609,7 @@ APP_JS = """(() => {
     }
   });
 
+  $("btn-download").onclick = () => downloadSolution(null);
   $("btn-pause").onclick = () => submitAction("set_mode", { mode: "paused" });
   $("btn-set-mode").onclick = () => submitAction("set_mode", { mode: $("mode-select").value });
   $("btn-drain").onclick = () => submitAction("drain", {});
@@ -540,6 +626,37 @@ APP_JS = """(() => {
     show($("app-view"), false);
     show($("login-view"), true);
   };
+
+  $("cf-feedback-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const rawScore = $("cf-score").value.trim();
+    const score = Number.parseFloat(rawScore);
+    if (!Number.isFinite(score)) {
+      setFeedback("Codeforces score must be a valid number.", true);
+      return;
+    }
+    try {
+      const res = await api("/api/cf-feedback", {
+        method: "POST",
+        body: JSON.stringify({
+          candidate_hash: $("cf-candidate").value.trim() || null,
+          score,
+          first_failed_test: $("cf-failed-test").value.trim(),
+          verdict: $("cf-verdict").value,
+          notes: $("cf-notes").value.trim(),
+          send_directive: $("cf-send-directive").checked,
+        }),
+      });
+      if (!res) return;
+      setFeedback("Recorded Codeforces feedback: " + (res.summary || "ok"), false);
+      $("cf-score").value = "";
+      $("cf-failed-test").value = "";
+      $("cf-notes").value = "";
+      await refresh();
+    } catch (err) {
+      setFeedback("Codeforces feedback failed: " + err.message, true);
+    }
+  });
 
   $("instruct-form").addEventListener("submit", async (e) => {
     e.preventDefault();
