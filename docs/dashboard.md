@@ -32,3 +32,8 @@ ssh -N -L 127.0.0.1:8787:127.0.0.1:8787 <USER>@<EC2_HOST>
 ```
 
 Then open `http://127.0.0.1:8787` locally and paste your token.
+
+## Contest workflow from the dashboard
+- Click **Download Best Solution** (or **Download** on any approved candidate) to fetch the SHA-256 verified `solution-<hash>.cpp` directly via `POST /api/export` for manual Codeforces submission.
+- Use the **Codeforces Submission & Feedback** panel (`POST /api/cf-feedback`) to log the official Codeforces score, verdict, and first failed test; it records a confirmed `[CF]` research note and sends an active `directive` to the next Strategist/Designer/Implementer turn.
+

@@ -80,3 +80,6 @@ uv run --locked challenge-lab export \
   --campaign icpc-routing --socket "$LAB_SOCK" \
   --output "$HOME/exports/icpc-best-$(date +%Y%m%d-%H%M%S)"
 ```
+
+*(You can also click **Download Best Solution** directly in the dashboard at `http://127.0.0.1:8787`, submit on Codeforces, and enter the official score + first failed test in the **Codeforces Submission & Feedback** card to steer the next agent turn automatically.)*
+

@@ -909,6 +909,7 @@ def run_icpc_demo() -> dict[str, Any]:
                     worker_thread.start()
 
                     def on_tick() -> None:
+                        apply_pending(store)
                         current_mode[0] = CampaignMode(store.campaign(campaign_id)["mode"])
                         res = worker_thread.poll_result()
                         if res is not None:
@@ -929,14 +930,24 @@ def run_icpc_demo() -> dict[str, Any]:
                             if req is not None:
                                 worker_thread.submit(req)
 
-                    endpoint = Endpoint(store, socket_path, on_tick=on_tick)
+                    endpoint = Endpoint(store, socket_path)
 
                     async def run_server() -> None:
-                        task = asyncio.create_task(endpoint.serve(stop_event))
+                        async def tick_loop() -> None:
+                            while not stop_event.is_set():
+                                on_tick()
+                                await asyncio.sleep(0.05)
+
+                        server_task = asyncio.create_task(endpoint.serve(stop_event))
+                        tick_task = asyncio.create_task(tick_loop())
                         while not socket_path.exists():
                             await asyncio.sleep(0.01)
                         ready.set()
-                        await task
+                        try:
+                            await server_task
+                        finally:
+                            tick_task.cancel()
+                            await asyncio.gather(tick_task, return_exceptions=True)
 
                     loop.run_until_complete(run_server())
             except BaseException as error:  # pragma: no cover
@@ -1127,6 +1138,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
 
         def on_tick() -> None:
+            apply_pending(store)
             mode = CampaignMode(store.campaign(args.campaign)["mode"])
             current_mode[0] = mode
             res = worker.poll_result()
@@ -1153,8 +1165,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                     supervised_pending[0] = mode is CampaignMode.SUPERVISED
                     worker.submit(req)
 
+        async def serve_live() -> None:
+            endpoint = Endpoint(store, socket_path)
+
+            async def tick_loop() -> None:
+                while True:
+                    on_tick()
+                    await asyncio.sleep(0.05)
+
+            tick_task = asyncio.create_task(tick_loop())
+            try:
+                await endpoint.serve()
+            finally:
+                tick_task.cancel()
+                await asyncio.gather(tick_task, return_exceptions=True)
+
         try:
-            asyncio.run(Endpoint(store, socket_path, on_tick=on_tick).serve())
+            asyncio.run(serve_live())
         finally:
             worker.stop()
     return 0
