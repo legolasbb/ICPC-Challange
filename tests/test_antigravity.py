@@ -1,0 +1,506 @@
+import json
+import os
+import sqlite3
+import sys
+import tempfile
+import unittest
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from unittest.mock import patch
+
+from challenge_lab.antigravity import (
+    AntigravityProvider,
+    AntigravityWorker,
+    ModelBinding,
+    PreflightError,
+    Status,
+    redact,
+)
+from challenge_lab.contracts import CampaignMode, JobPacket, ResultStatus, Role
+from challenge_lab.provider_budget import (
+    BudgetBlocked,
+    BudgetReason,
+    MemoryBudgetStore,
+    PendingCall,
+    PoolPolicy,
+    PoolQuota,
+    ProviderBudget,
+    UsageSnapshot,
+    parse_usage,
+)
+from challenge_lab.provider_store import SQLiteBudgetStore
+from challenge_lab.provider_worker import main as worker_main
+
+FIXTURE = Path(__file__).parent.resolve() / "fixtures" / "provider" / "fake_agy.py"
+NOW = datetime(2050, 1, 1, tzinfo=UTC)
+SHARED = {
+    Role.ORCHESTRATOR: ModelBinding("fixture-neon", "shared", "high"),
+    Role.RESEARCHER: ModelBinding("fixture-carbon", "shared"),
+    Role.IMPLEMENTER: ModelBinding("fixture-hydrogen", "hydrogen"),
+}
+POLICIES = {"shared": PoolPolicy(3, 1), "hydrogen": PoolPolicy(4)}
+
+
+@dataclass
+class FixtureClock:
+    instant: datetime = NOW
+
+    def now(self) -> datetime:
+        return self.instant
+
+
+class AdapterTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.workspace = Path(directory.name)
+        (self.workspace / "trace.jsonl").touch()
+        self.settings = self.workspace / "settings.json"
+        self.settings.write_text('{"useG1Credits": false}')
+        self.clock = FixtureClock()
+        self.mode = CampaignMode.SUPERVISED
+        self.budget = ProviderBudget(POLICIES, MemoryBudgetStore())
+        self.attempts = []
+        self.worker = self.make_worker()
+        self.provider = self.make_provider()
+
+    def make_worker(self, **options) -> AntigravityWorker:
+        return AntigravityWorker(
+            (sys.executable, str(FIXTURE)), self.workspace, self.clock, **options
+        )
+
+    def make_provider(self) -> AntigravityProvider:
+        return AntigravityProvider(
+            self.worker,
+            self.budget,
+            self.clock,
+            lambda: self.mode,
+            SHARED,
+            self.attempts.append,
+        )
+
+    def case(self, name: str) -> None:
+        (self.workspace / "fixture-mode").write_text(name)
+
+    def preflight(self, **overrides) -> frozenset[str]:
+        values = {
+            "settings": self.settings,
+            "version": "agy test-1.0",
+            "tool_policy_verified": True,
+        }
+        return self.worker.preflight(**(values | overrides))
+
+    def ready(self) -> None:
+        self.preflight()
+        self.provider.refresh_usage()
+
+    def events(self) -> list[dict]:
+        trace = self.workspace / "trace.jsonl"
+        return [json.loads(line) for line in trace.read_text().splitlines()]
+
+    def commands(self) -> list[str]:
+        return [event["command"] for event in self.events()]
+
+    def job(self, attempt: int = 1, role=Role.ORCHESTRATOR) -> JobPacket:
+        return JobPacket(
+            job_id=f"job:{attempt}",
+            campaign_id="fixture",
+            role=role,
+            parent_hash="a" * 64,
+            spec_hash="b" * 64,
+            task="Return READY as a job result.",
+            deadline=self.clock.now() + timedelta(seconds=10),
+        )
+
+    def test_success_records_bound_result_and_leaves_billing_environment_behind(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "GOOGLE_API_KEY": "synthetic",
+                "GEMINI_API_KEY": "synthetic",
+                "GOOGLE_APPLICATION_CREDENTIALS": "/synthetic",
+            },
+        ):
+            self.worker = self.make_worker()
+            self.provider = self.make_provider()
+            self.ready()
+            attempt = self.provider.run_attempt(self.job())
+
+        self.assertIs(attempt.status, Status.SUCCESS)
+        self.assertEqual(attempt.result.summary, "READY")
+        self.assertEqual(attempt.conversation_id, "fixture:conversation")
+        self.assertEqual((attempt.model, attempt.effort), ("fixture-neon", "high"))
+        self.assertEqual((attempt.input_tokens, attempt.output_tokens), (12, 3))
+        self.assertEqual((attempt.exit_code, attempt.observed_at), (0, NOW))
+        self.assertGreater(attempt.duration_seconds, 0)
+        self.assertRegex(attempt.result_hash, r"^[0-9a-f]{64}$")
+        self.assertIn("[redacted]", attempt.redacted_stderr)
+        self.assertNotIn("synthetic-secret", attempt.redacted_stderr)
+        self.assertNotIn("synthetic-refresh", attempt.redacted_stderr)
+        self.assertNotIn("example.invalid", attempt.redacted_stderr)
+        self.assertEqual(self.attempts, [attempt])
+        self.assertEqual(self.commands(), ["--version", "--help", "models", "/usage", "inference"])
+        self.assertTrue(all(not event["api_credentials"] for event in self.events()))
+        self.assertIs(self.provider.run_attempt(self.job()).status, BudgetReason.DUPLICATE)
+        self.assertEqual(self.commands().count("inference"), 1)
+
+    def test_preflight_separately_gates_policy_credits_version_and_flags(self) -> None:
+        self.assertIs(self.provider.run_attempt(self.job()).status, Status.PREFLIGHT_REQUIRED)
+        with self.assertRaisesRegex(PreflightError, "deny policy"):
+            self.preflight(tool_policy_verified=False)
+        self.settings.write_text('{"useG1Credits": true}')
+        with self.assertRaisesRegex(PreflightError, "extra credits"):
+            self.preflight()
+        self.assertEqual(self.commands(), [])
+
+        self.settings.write_text('{"useG1Credits": false}')
+        with self.assertRaisesRegex(PreflightError, "pinned version"):
+            self.preflight(version="unverified")
+        self.case("unsupported")
+        with self.assertRaisesRegex(PreflightError, "lacks --print-timeout"):
+            self.preflight()
+        self.assertEqual(self.commands(), ["--version", "--version", "--help"])
+        self.assertIs(self.provider.run_attempt(self.job()).status, Status.PREFLIGHT_REQUIRED)
+
+    def test_model_discovery_and_settings_drift_never_trigger_fallback(self) -> None:
+        self.assertEqual(
+            self.preflight(), frozenset({"fixture-neon", "fixture-carbon", "fixture-hydrogen"})
+        )
+        self.provider.refresh_usage()
+        status = self.provider.run_attempt(self.job(role=Role.CRITIC)).status
+        self.assertIs(status, Status.MODEL_UNAVAILABLE)
+        self.settings.write_text('{"useG1Credits": true}')
+        with self.assertRaisesRegex(PreflightError, "extra credits"):
+            self.provider.refresh_usage()
+        status = self.provider.run_attempt(self.job()).status
+        self.assertIs(status, Status.PREFLIGHT_REQUIRED)
+        self.assertNotIn("inference", self.commands())
+        self.assertEqual(self.budget.state.pools["shared"].used, 0)
+
+    def test_paused_and_benchmark_only_block_inference_and_usage_probes(self) -> None:
+        self.ready()
+        for mode in (CampaignMode.PAUSED, CampaignMode.BENCHMARK_ONLY):
+            with self.subTest(mode=mode):
+                self.mode = mode
+                self.assertIs(self.provider.run(self.job()).status, ResultStatus.BLOCKED)
+                with self.assertRaises(PreflightError):
+                    self.provider.refresh_usage()
+        self.assertEqual(self.commands(), ["--version", "--help", "models", "/usage"])
+
+    def test_expired_deadline_never_reserves_or_launches(self) -> None:
+        self.ready()
+        job = self.job()
+        self.clock.instant = job.deadline
+        self.assertIs(self.provider.run_attempt(job).status, Status.DEADLINE)
+        self.assertNotIn("inference", self.commands())
+        self.assertIsNone(self.budget.state.pending)
+
+    def test_malformed_wrong_binding_crash_timeout_and_no_automatic_retry(self) -> None:
+        self.worker = self.make_worker(timeout_seconds=1, max_output_bytes=4096)
+        self.provider = self.make_provider()
+        self.ready()
+        for index, (case, expected) in enumerate(
+            (
+                ("malformed", Status.MALFORMED),
+                ("unbound", Status.MALFORMED),
+                ("missing_model", Status.MALFORMED),
+                ("crash", Status.CRASH),
+                ("timeout", Status.TIMEOUT),
+                ("output_limit", Status.OUTPUT_LIMIT),
+            ),
+            start=1,
+        ):
+            with self.subTest(case=case):
+                self.budget = ProviderBudget({"shared": PoolPolicy(10)}, MemoryBudgetStore())
+                self.provider = self.make_provider()
+                self.provider.refresh_usage()
+                self.case(case)
+                # The usage fixture remains safe for all of the inference failure cases.
+                job = self.job(index)
+                attempt = self.provider.run_attempt(job)
+                self.assertIs(attempt.status, expected)
+                self.assertTrue(attempt.reconciliation_required)
+                self.assertLess(attempt.duration_seconds, 4)
+                self.assertEqual(self.budget.state.pending.attempt_id, job.job_id)
+                self.assertIs(
+                    self.provider.run_attempt(self.job(42)).status,
+                    BudgetReason.RECONCILE,
+                )
+                with self.assertRaisesRegex(PreflightError, "reconcile"):
+                    self.provider.refresh_usage()
+                self.assertEqual(self.commands().count("inference"), index)
+                self.budget.reconcile(job.job_id)
+                self.assertIs(self.provider.run_attempt(job).status, BudgetReason.DUPLICATE)
+
+    def test_denial_in_exit_zero_envelope_or_stderr_is_a_failed_result(self) -> None:
+        self.ready()
+        for index, case in enumerate(("tool_denial", "stderr_denial"), start=1):
+            self.case(case)
+            attempt = self.provider.run_attempt(self.job(index))
+            self.assertIs(attempt.status, Status.TOOL_DENIED)
+            self.assertEqual(attempt.exit_code, 0)
+            self.assertIs(attempt.result.status, ResultStatus.BLOCKED)
+            self.assertIsNone(self.budget.state.pending)
+
+    def test_unknown_quota_prevents_dispatch_and_retains_redacted_observation(self) -> None:
+        self.case("unknown_quota")
+        self.preflight()
+        snapshot = self.provider.refresh_usage()
+        self.assertEqual(dict(snapshot.quotas), {})
+        self.assertIn("Shared credits reset later today", snapshot.redacted_output)
+        self.assertNotIn("user@example.invalid", snapshot.redacted_output)
+        self.assertIs(self.provider.run_attempt(self.job()).status, BudgetReason.QUOTA_UNKNOWN)
+        self.assertNotIn("inference", self.commands())
+
+    def test_shared_pool_reserve_requires_approval_and_does_not_spend_other_pool(self) -> None:
+        self.ready()
+        self.assertIs(self.provider.run_attempt(self.job(1)).status, Status.SUCCESS)
+        self.assertIs(
+            self.provider.run_attempt(self.job(2, Role.RESEARCHER)).status,
+            Status.SUCCESS,
+        )
+        self.assertIs(self.provider.run_attempt(self.job(3)).status, BudgetReason.RESERVE_REQUIRED)
+        self.assertIs(
+            self.provider.run_attempt(self.job(4, Role.IMPLEMENTER)).status,
+            Status.SUCCESS,
+        )
+        self.assertIs(
+            self.provider.run_attempt(self.job(3), reserve_approved=True).status, Status.SUCCESS
+        )
+        self.assertIs(
+            self.provider.run_attempt(self.job(5), reserve_approved=True).status,
+            BudgetReason.EXHAUSTED,
+        )
+        self.assertEqual(self.commands().count("inference"), 4)
+
+    def test_known_throttle_blocks_shared_pool_until_reset_and_fresh_observation(self) -> None:
+        self.ready()
+        self.case("throttle")
+        attempt = self.provider.run_attempt(self.job())
+        self.assertIs(attempt.status, Status.THROTTLED)
+        self.assertEqual(attempt.resets_at, NOW + timedelta(hours=1))
+        self.case("success")
+        self.assertIs(
+            self.provider.run_attempt(self.job(2, Role.RESEARCHER)).status,
+            BudgetReason.COOLDOWN,
+        )
+        self.assertIs(
+            self.provider.run_attempt(self.job(3, Role.IMPLEMENTER)).status, Status.SUCCESS
+        )
+        self.clock.instant = attempt.resets_at
+        self.assertIs(self.provider.run_attempt(self.job(2)).status, BudgetReason.QUOTA_UNKNOWN)
+        self.provider.refresh_usage()
+        self.assertIs(self.provider.run_attempt(self.job(2)).status, Status.SUCCESS)
+        self.assertEqual(self.commands().count("inference"), 3)
+
+    def test_unknown_throttle_blocks_until_new_supported_snapshot(self) -> None:
+        self.ready()
+        self.case("unknown_throttle")
+        attempt = self.provider.run_attempt(self.job())
+        self.assertIs(attempt.status, Status.THROTTLED)
+        self.assertIsNone(attempt.resets_at)
+        self.clock.instant += timedelta(seconds=1)
+        self.case("unknown_quota")
+        self.provider.refresh_usage()
+        self.assertIs(self.provider.run_attempt(self.job(2)).status, BudgetReason.QUOTA_UNKNOWN)
+        self.clock.instant += timedelta(seconds=1)
+        self.case("success")
+        self.provider.refresh_usage()
+        self.assertIs(self.provider.run_attempt(self.job(2)).status, Status.SUCCESS)
+
+    def test_expired_auth_pauses_account_and_entitlement_pauses_affected_model(self) -> None:
+        self.ready()
+        self.case("auth")
+        self.assertIs(self.provider.run_attempt(self.job()).status, Status.AUTH_REQUIRED)
+        self.assertIs(
+            self.provider.run_attempt(self.job(2, Role.IMPLEMENTER)).status,
+            BudgetReason.AUTH_REQUIRED,
+        )
+        with self.assertRaisesRegex(PreflightError, "authentication"):
+            self.provider.refresh_usage()
+
+        self.budget.restore_access("fixture-neon")
+        self.case("entitlement")
+        self.assertIs(self.provider.run_attempt(self.job(2)).status, Status.ENTITLEMENT)
+        self.assertIs(self.provider.run_attempt(self.job(3)).status, BudgetReason.ENTITLEMENT)
+        self.case("success")
+        self.assertIs(
+            self.provider.run_attempt(self.job(4, Role.RESEARCHER), reserve_approved=True).status,
+            Status.SUCCESS,
+        )
+        self.assertEqual(self.commands().count("inference"), 3)
+
+    def test_unexpected_reported_model_is_denied(self) -> None:
+        self.ready()
+        self.case("model_mismatch")
+        self.assertIs(self.provider.run_attempt(self.job()).status, Status.ENTITLEMENT)
+        self.assertEqual(self.commands().count("inference"), 1)
+
+    def test_restart_after_failed_attempt_record_never_relaunches_an_uncertain_job(self) -> None:
+        db_path = self.workspace / "controller.sqlite3"
+        with closing(sqlite3.connect(db_path, isolation_level=None)) as db:
+            store = SQLiteBudgetStore(db, "primary")
+            self.budget = ProviderBudget(POLICIES, store)
+
+            def unavailable_recorder(_attempt) -> None:
+                with closing(sqlite3.connect(db_path, isolation_level=None)) as verification_db:
+                    fresh_store = SQLiteBudgetStore(verification_db, "primary")
+                    self.assertEqual(fresh_store.load().pending.attempt_id, "job:1")
+                raise RuntimeError("attempt storage unavailable")
+
+            self.provider = AntigravityProvider(
+                self.worker,
+                self.budget,
+                self.clock,
+                lambda: self.mode,
+                SHARED,
+                unavailable_recorder,
+            )
+            self.ready()
+            with self.assertRaisesRegex(RuntimeError, "attempt storage unavailable"):
+                self.provider.run_attempt(self.job())
+        with closing(sqlite3.connect(db_path, isolation_level=None)) as db:
+            self.budget = ProviderBudget(POLICIES, SQLiteBudgetStore(db, "primary"))
+            self.worker = self.make_worker()
+            self.provider = self.make_provider()
+            self.preflight()
+            self.assertIs(self.provider.run_attempt(self.job()).status, BudgetReason.RECONCILE)
+            self.assertIs(self.provider.run_attempt(self.job(2)).status, BudgetReason.RECONCILE)
+        self.assertEqual(self.commands().count("inference"), 1)
+
+    def make_executable(self) -> Path:
+        executable = self.workspace / "fake-agy"
+        source = FIXTURE.read_text().split("\n", 1)[1]
+        executable.write_text(f"#!{sys.executable}\n{source}")
+        executable.chmod(0o700)
+        return executable
+
+    def test_failed_spawn_releases_reservation_and_never_retries_by_itself(self) -> None:
+        executable = self.make_executable()
+        self.worker = AntigravityWorker((str(executable),), self.workspace, self.clock)
+        self.provider = self.make_provider()
+        self.ready()
+        executable.unlink()
+        attempt = self.provider.run_attempt(self.job())
+        self.assertIs(attempt.status, Status.LAUNCH_FAILURE)
+        self.assertIsNone(self.budget.state.pending)
+        self.assertEqual(self.budget.state.pools["shared"].used, 0)
+        self.assertEqual(self.commands().count("inference"), 0)
+        self.make_executable()
+        self.assertIs(self.provider.run_attempt(self.job()).status, Status.SUCCESS)
+        self.assertEqual(self.commands().count("inference"), 1)
+
+    def test_live_smoke_requires_opt_in_and_never_uses_quota_probe_or_second_call(self) -> None:
+        executable = self.make_executable()
+        args = [
+            "live-smoke",
+            "--executable",
+            str(executable),
+            "--workspace",
+            str(self.workspace),
+            "--version",
+            "agy test-1.0",
+            "--settings",
+            str(self.settings),
+            "--verified-tool-policy",
+            "--model",
+            "fixture-hydrogen",
+        ]
+        with patch("sys.stderr"), self.assertRaises(SystemExit) as missing_opt_in:
+            worker_main(args)
+        self.assertEqual(missing_opt_in.exception.code, 2)
+        self.assertEqual(self.commands(), [])
+        with patch("sys.stdout"):
+            self.assertEqual(worker_main([*args, "--allow-one-live-call"]), 0)
+        self.assertEqual(self.commands(), ["--version", "--help", "models", "inference"])
+
+
+class BudgetStorageTests(unittest.TestCase):
+    def test_reopened_controller_connection_retains_throttle_and_uncertain_launch(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            db_path = Path(temporary) / "controller.sqlite3"
+            db = sqlite3.connect(db_path, isolation_level=None)
+            budget = ProviderBudget(POLICIES, SQLiteBudgetStore(db, "fixture"))
+            budget.observe(
+                UsageSnapshot(
+                    NOW,
+                    {
+                        "shared": PoolQuota(50, NOW + timedelta(hours=4)),
+                        "hydrogen": PoolQuota(50, NOW + timedelta(hours=4)),
+                    },
+                    "sanitized observation",
+                )
+            )
+            budget.reserve(PendingCall("first", "shared", "fixture-neon", NOW))
+            budget.settle("first", reason=BudgetReason.COOLDOWN, resets_at=NOW + timedelta(hours=1))
+            budget.reserve(PendingCall("uncertain", "hydrogen", "fixture-hydrogen", NOW))
+            db.close()
+
+            db = sqlite3.connect(db_path, isolation_level=None)
+            self.addCleanup(db.close)
+            budget = ProviderBudget(POLICIES, SQLiteBudgetStore(db, "fixture"))
+            self.assertEqual(budget.state.usage.redacted_output, "sanitized observation")
+            self.assertEqual(budget.state.pending.attempt_id, "uncertain")
+            with self.assertRaises(BudgetBlocked) as pending:
+                budget.reserve(PendingCall("next", "hydrogen", "fixture-hydrogen", NOW))
+            self.assertIs(pending.exception.reason, BudgetReason.RECONCILE)
+            budget.reconcile("uncertain")
+            with self.assertRaises(BudgetBlocked) as duplicate:
+                budget.reserve(PendingCall("uncertain", "hydrogen", "fixture-hydrogen", NOW))
+            self.assertIs(duplicate.exception.reason, BudgetReason.DUPLICATE)
+            with self.assertRaises(BudgetBlocked) as throttle:
+                budget.reserve(PendingCall("new", "shared", "fixture-carbon", NOW))
+            self.assertIs(throttle.exception.reason, BudgetReason.COOLDOWN)
+            self.assertEqual(budget.state.pools["hydrogen"].remaining, 49)
+
+    def test_pending_budget_save_cannot_join_a_rollbackable_controller_transaction(self) -> None:
+        with sqlite3.connect(":memory:", isolation_level=None) as db:
+            store = SQLiteBudgetStore(db, "fixture")
+            budget = ProviderBudget(POLICIES, store)
+            db.execute("BEGIN")
+            with self.assertRaisesRegex(RuntimeError, "committed controller connection"):
+                budget.observe(UsageSnapshot(NOW, {}))
+            db.execute("ROLLBACK")
+            self.assertIsNone(budget.state.usage)
+
+    def test_obsolete_budget_cannot_overwrite_controller_quota(self) -> None:
+        with sqlite3.connect(":memory:", isolation_level=None) as db:
+            first = ProviderBudget(POLICIES, SQLiteBudgetStore(db, "primary"))
+            second = ProviderBudget(POLICIES, SQLiteBudgetStore(db, "primary"))
+            first.observe(UsageSnapshot(NOW, {}))
+            with self.assertRaisesRegex(RuntimeError, "another store instance"):
+                second.observe(UsageSnapshot(NOW + timedelta(seconds=1), {}))
+            store = SQLiteBudgetStore(db, "primary")
+            self.assertEqual(store.load().usage.observed_at, NOW)
+
+    def test_unknown_duplicate_invalid_reset_and_expired_rows_do_not_grant_quota(self) -> None:
+        output = "\n".join(
+            (
+                "shared: 50 calls remaining; resets at 2050-01-01T04:00:00Z",
+                "shared: 5 calls remaining; resets at 2050-01-01T04:00:00Z",
+                "expired: 1 calls remaining; resets at 2050-01-01T00:00:00Z",
+                "invalid: 5 calls remaining; resets at 2050-13-01T00:00:00Z",
+                "unknown: 9% until tomorrow",
+            )
+        )
+        self.assertEqual(dict(parse_usage(output, NOW).quotas), {})
+
+    def test_redaction_covers_json_credentials_headers_oauth_and_private_account(self) -> None:
+        value = (
+            '{"access_token":"synthetic-with space", "client_secret": "fixture-secret"}\n'
+            "Authorization: Bearer fixture-header\n"
+            "https://example.invalid/?code=fixture-code&state=fixture-state\n"
+            "account fixture@example.invalid"
+        )
+        sanitized = redact(value)
+        for value in (
+            "synthetic-with",
+            "fixture-secret",
+            "fixture-header",
+            "fixture-code",
+            "fixture-state",
+            "fixture@example.invalid",
+        ):
+            self.assertNotIn(value, sanitized)
