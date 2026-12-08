@@ -23,6 +23,7 @@ from challenge_lab.evaluation import ToyFixture, default_toy_suite
 from challenge_lab.fake_provider import FAKE_AGY_VERSION
 from challenge_lab.prompts import (
     DEFAULT_PROBLEM_SUMMARY,
+    MAX_TASK_CHARS,
     PROMPT_VERSION,
     build_coding_task_prompt,
     build_designer_prompt,
@@ -90,7 +91,7 @@ class PromptTests(unittest.TestCase):
             remaining_calls=5,
         )
         self.assertIn("role=strategist mode=plan", strat)
-        self.assertLessEqual(len(strat), 4096)
+        self.assertLessEqual(len(strat), MAX_TASK_CHARS)
 
         design = build_designer_prompt(
             campaign_id="toy:test",
@@ -103,7 +104,7 @@ class PromptTests(unittest.TestCase):
             active_instructions=[],
         )
         self.assertIn("role=designer mode=plan", design)
-        self.assertLessEqual(len(design), 4096)
+        self.assertLessEqual(len(design), MAX_TASK_CHARS)
 
         coding = build_coding_task_prompt(
             campaign_id="toy:test",
@@ -119,13 +120,51 @@ class PromptTests(unittest.TestCase):
         )
         self.assertIn("role=implementer mode=accept-edits", coding)
         self.assertIn("design_proposal", coding)
-        self.assertLessEqual(len(coding), 4096)
+        self.assertLessEqual(len(coding), MAX_TASK_CHARS)
 
         self.assertEqual(parse_strategist_action("ACTION: EXPLORE\nTry new algo")[0], "explore")
         self.assertEqual(parse_strategist_action("ACTION: REFINE\nTune")[0], "refine")
         self.assertEqual(parse_strategist_action("ACTION: STOP\nDone")[0], "stop")
         self.assertEqual(parse_strategist_action("No header", stalled_trials=2)[0], "explore")
         self.assertEqual(parse_strategist_action("No header", stalled_trials=0)[0], "refine")
+
+    def test_prompts_preserve_full_brief_design_size_limits_and_valid_json(self) -> None:
+        incumbent = "a" * 64
+        long_brief = "ACTION: EXPLORE\nBRIEF: " + ("B" * 5500) + "_END_BRIEF"
+        long_design = "APPROACH: full\nMECHANISM: " + ("D" * 9000) + "_END_DESIGN"
+        rejections = [
+            {
+                "action": "workflow_rejected",
+                "reason": "workspace_security_error:candidate file must be 1..65536 bytes",
+                "timestamp": "2050-01-01T00:00:00Z",
+            }
+        ]
+        coding = build_coding_task_prompt(
+            campaign_id="icpc:test",
+            problem_summary=DEFAULT_PROBLEM_SUMMARY,
+            entrypoint="solution.cpp",
+            allowed_paths=("solution.cpp",),
+            incumbent_hash=incumbent,
+            incumbent_score=622.4,
+            recent_trials=[{"candidate_hash": incumbent[:12], "note": "N" * 400}],
+            active_instructions=[{"id": "i1", "priority": "directive", "text": "Stay <= 64KB."}],
+            strategy_brief=long_brief,
+            design_proposal=long_design,
+            incumbent_size_bytes=52000,
+            max_source_bytes=65536,
+            recent_rejections=rejections,
+        )
+        self.assertGreater(len(coding), 15000)
+        self.assertIn("_END_BRIEF", coding)
+        self.assertIn("_END_DESIGN", coding)
+        _, raw_json = coding.split("Context JSON:\n", 1)
+        parsed = json.loads(raw_json)
+        self.assertEqual(parsed["strategy_brief"], long_brief)
+        self.assertEqual(parsed["design_proposal"], long_design)
+        self.assertEqual(parsed["incumbent_size_bytes"], 52000)
+        self.assertEqual(parsed["max_source_bytes"], 65536)
+        self.assertEqual(parsed["remaining_source_bytes"], 13536)
+        self.assertEqual(parsed["recent_rejections"], rejections)
 
 
 class WorkspaceSecurityTests(unittest.TestCase):
@@ -204,6 +243,20 @@ class WorkspaceSecurityTests(unittest.TestCase):
             self.assertEqual(verified.source_hash, verified.source.source_hash)
             self.assertEqual(verified.file_hashes["solver.py"], verified.source_hash)
             self.assertEqual(len(verified.workspace_hash), 64)
+
+    def test_oversized_candidate_reports_actual_bytes_and_64kb_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = prepare_candidate_workspace(
+                {"solution.cpp": b"int main(){return 0;}\n"}, Path(tmp) / "oversized"
+            )
+            (ws / "solution.cpp").write_bytes(b"a" * 70000)
+            with self.assertRaisesRegex(
+                WorkspaceSecurityError,
+                r"1\.\.65536 bytes \(got 70000 bytes; 64 KB limit\): solution\.cpp",
+            ):
+                verify_candidate_workspace(
+                    ws, entrypoint="solution.cpp", allowed_paths=("solution.cpp",)
+                )
 
 
 class CampaignReplayTests(unittest.TestCase):
@@ -681,3 +734,101 @@ class CampaignReplayTests(unittest.TestCase):
             ]
             inference_trace = [row for row in trace if row["command"] == "inference"]
             self.assertEqual(len(inference_trace), 1)
+
+    def test_improvement_continues_refinement_and_explores_only_after_stopping_improvement(
+        self,
+    ) -> None:
+        mid_bytes = b"# mid solver\n"
+        best_bytes = ToyFixture.CHALLENGER.source.contents
+        mid_source = CandidateSource(mid_bytes)
+
+        script = {
+            "version": FAKE_AGY_VERSION,
+            "usage": {
+                "account": "user@example.invalid",
+                "pools": {
+                    "shared": {"remaining": 20, "resets_at": "2050-01-01T04:00:00Z"},
+                    "hydrogen": {"remaining": 20, "resets_at": "2050-01-01T04:00:00Z"},
+                },
+            },
+            "responses": [
+                # Step 1 (from baseline): EXPLORE allowed -> uses Designer -> promotes mid_bytes
+                {"summary": "ACTION: EXPLORE\nBRIEF: Try initial design."},
+                {"summary": "APPROACH: mid\nMECHANISM: Partial improvement."},
+                {
+                    "summary": "Implemented mid solver.",
+                    "write_files": {"solver.py": mid_bytes.decode()},
+                },
+                # Step 2 (immediately after improvement): Strategist outputs EXPLORE,
+                # but workflow MUST continue REFINE (skip Designer!) -> promotes best_bytes
+                {"summary": "ACTION: EXPLORE\nBRIEF: Continue improving."},
+                {"summary": "Refined to best.", "write_files": {"solver.py": best_bytes.decode()}},
+                # Step 3 (after improvement): still REFINE -> regresses (stops improving)
+                {"summary": "ACTION: EXPLORE\nBRIEF: Over-tuned attempt."},
+                {
+                    "summary": "Regressed attempt.",
+                    "write_files": {"solver.py": REGRESSED_BYTES.decode()},
+                },
+                # Step 4 (stopped improving!): EXPLORE is unlocked -> Designer IS called!
+                {
+                    "summary": (
+                        "ACTION: EXPLORE\nBRIEF: Spin a new idea now that we stopped improving."
+                    )
+                },
+                {"summary": "APPROACH: new_idea\nMECHANISM: Fresh mechanism."},
+                {"summary": "Tried new idea.", "write_files": {"solver.py": best_bytes.decode()}},
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            store, workflow, provider, _ = self._build_harness(
+                Path(tmp), script, shared_calls=10, hydrogen_calls=10, max_calls=20
+            )
+            # Register mid_source in the fixture evaluator with a score between baseline and best.
+            suite = workflow.evaluator.suite
+            workflow.evaluator = FixtureCandidateEvaluator(
+                suite,
+                extra_fixtures={
+                    mid_source.source_hash: lambda inst: Execution(
+                        RunStatus.OK,
+                        (
+                            json.dumps(
+                                sorted(
+                                    sorted(range(len(inst.values)), key=lambda i: -inst.values[i])[
+                                        : max(1, inst.count_limit - 1)
+                                    ]
+                                )
+                            )
+                            + "\n"
+                        ).encode("utf-8"),
+                        exit_code=0,
+                    ),
+                    CandidateSource(REGRESSED_BYTES).source_hash: lambda _i: Execution(
+                        RunStatus.OK, b"[]\n", exit_code=0
+                    ),
+                },
+            )
+            campaign_id = workflow.campaign_id
+            workflow.bootstrap_baseline(ToyFixture.BASELINE.source)
+            _submit_command(store, campaign_id, Action.SET_MODE, {"mode": "autonomous"}, "go")
+            provider.refresh_usage()
+
+            s1 = workflow.step()
+            self.assertEqual(s1.status, "promoted")
+            self.assertTrue(s1.used_designer)
+            self.assertTrue(workflow.last_attempt_improved)
+
+            s2 = workflow.step()
+            self.assertEqual(s2.status, "promoted")
+            self.assertEqual(s2.strategy_action, "refine")
+            self.assertFalse(s2.used_designer)
+            self.assertTrue(workflow.last_attempt_improved)
+
+            s3 = workflow.step()
+            self.assertEqual(s3.status, "kept_incumbent")
+            self.assertEqual(s3.strategy_action, "refine")
+            self.assertFalse(s3.used_designer)
+            self.assertFalse(workflow.last_attempt_improved)
+
+            s4 = workflow.step()
+            self.assertEqual(s4.strategy_action, "explore")
+            self.assertTrue(s4.used_designer)

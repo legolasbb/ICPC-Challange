@@ -23,6 +23,8 @@ from ._wire import (
 from .clock import require_utc
 
 TOY_CAMPAIGN_PREFIX = "toy:"
+MAX_TASK_TEXT_CHARS = 100_000
+MAX_SUMMARY_TEXT_CHARS = 65_536
 
 
 class CampaignMode(StrEnum):
@@ -84,7 +86,7 @@ class JobPacket:
             raise ContractError("unsupported job role")
         require_hash(self.parent_hash, "parent_hash")
         require_hash(self.spec_hash, "spec_hash")
-        require_text(self.task, "task", 4096)
+        require_text(self.task, "task", MAX_TASK_TEXT_CHARS)
         require_utc(self.deadline)
         require_string_tuple(self.evidence_hashes, "evidence_hashes", require_hash)
         require_string_tuple(self.allowed_paths, "allowed_paths", require_path)
@@ -196,7 +198,7 @@ class JobResult:
         require_hash(self.parent_hash, "parent_hash")
         if not isinstance(self.status, ResultStatus):
             raise ContractError("unsupported result status")
-        require_text(self.summary, "summary", 4096)
+        require_text(self.summary, "summary", MAX_SUMMARY_TEXT_CHARS)
         require_string_tuple(self.evidence_hashes, "evidence_hashes", require_hash)
         require_string_tuple(self.uncertainties, "uncertainties", _require_uncertainty)
         require_string_tuple(self.artifact_paths, "artifact_paths", require_path)

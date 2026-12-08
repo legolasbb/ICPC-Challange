@@ -69,10 +69,12 @@ def _read_regular_nofollow(path: Path) -> bytes:
             raise WorkspaceSecurityError(f"workspace entry is not a regular file: {path.name}")
         if info.st_nlink != 1:
             raise WorkspaceSecurityError(f"hardlinked file rejected: {path.name}")
+        actual_size = info.st_size
         data = file.read(MAX_SOURCE_BYTES + 1)
     if not 1 <= len(data) <= MAX_SOURCE_BYTES:
         raise WorkspaceSecurityError(
-            f"candidate file must be 1..{MAX_SOURCE_BYTES} bytes: {path.name}"
+            f"candidate file must be 1..{MAX_SOURCE_BYTES} bytes "
+            f"(got {actual_size} bytes; 64 KB limit): {path.name}"
         )
     return data
 

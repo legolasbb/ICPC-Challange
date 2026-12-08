@@ -104,7 +104,7 @@ def _parse_agy_usage_groups(
             return UsageSnapshot(observed_at, {}, output)
         fractions: list[float] = []
         future_resets: list[datetime] = []
-        all_epoch = True
+        zero_resets: list[datetime] = []
         prefixes: set[str] = set()
         for bucket in buckets:
             if not isinstance(bucket, dict):
@@ -132,20 +132,22 @@ def _parse_agy_usage_groups(
             fractions.append(frac_f)
             if "-" in bucket_id:
                 prefixes.add(bucket_id.split("-", 1)[0])
-            if reset_dt != _EPOCH_UTC:
-                all_epoch = False
             if reset_dt > observed_at:
                 future_resets.append(reset_dt)
+                if frac_f <= 0.0:
+                    zero_resets.append(reset_dt)
                 rem = 0 if frac_f <= 0.0 else max(1, min(100000, int(frac_f * 1000)))
                 quotas[bucket_id] = PoolQuota(rem, reset_dt)
             elif reset_dt == _EPOCH_UTC and frac_f >= 1.0:
-                quotas[bucket_id] = PoolQuota(1000, observed_at + timedelta(hours=5))
+                default_reset = observed_at + timedelta(hours=5)
+                future_resets.append(default_reset)
+                quotas[bucket_id] = PoolQuota(1000, default_reset)
 
         min_frac = min(fractions)
-        if future_resets:
+        if zero_resets:
+            group_reset = max(zero_resets)
+        elif future_resets:
             group_reset = min(future_resets)
-        elif all_epoch and min_frac >= 1.0:
-            group_reset = observed_at + timedelta(hours=5)
         else:
             continue
         group_rem = 0 if min_frac <= 0.0 else max(1, min(100000, int(min_frac * 1000)))

@@ -1,14 +1,15 @@
 """Versioned role prompt templates and task builders for unmodified `agy` subagents."""
 
+import json
 import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from ._wire import dump_json
+from .contracts import MAX_TASK_TEXT_CHARS
 
 PROMPT_VERSION = 1
-MAX_TASK_CHARS = 4096
+MAX_TASK_CHARS = MAX_TASK_TEXT_CHARS
 
 DEFAULT_PROBLEM_SUMMARY = (
     "Maximize the sum of at most count_limit unique zero-based indices chosen from positive "
@@ -68,23 +69,48 @@ def parse_strategist_action(
     return fallback, summary.strip()
 
 
+def _encode_context(context: dict[str, Any]) -> str:
+    return json.dumps(
+        context, separators=(",", ":"), sort_keys=True, allow_nan=False, ensure_ascii=False
+    )
+
+
 def _format_task_prompt(role_tag: str, role_instructions: str, context: dict[str, Any]) -> str:
     prefix = f"[prompt=v{PROMPT_VERSION} {role_tag}]\n{role_instructions}\n\nContext JSON:\n"
-    encoded = dump_json(context).decode("utf-8")
+    encoded = _encode_context(context)
     prompt = prefix + encoded
     if len(prompt) <= MAX_TASK_CHARS:
         return prompt
+    # Only drop oldest history entries if an extreme payload exceeds the OS-safe task ceiling;
+    # never corrupt JSON or truncate strategy_brief / design_proposal unnecessarily.
     trimmed = dict(context)
-    if "recent_trials" in trimmed and isinstance(trimmed["recent_trials"], list):
-        trimmed["recent_trials"] = trimmed["recent_trials"][-3:]
-    for field in ("design_proposal", "strategy_brief"):
-        if isinstance(trimmed.get(field), str) and len(trimmed[field]) > 600:
-            trimmed[field] = trimmed[field][:600]
-    encoded = dump_json(trimmed).decode("utf-8")
-    prompt = prefix + encoded
-    if len(prompt) > MAX_TASK_CHARS:
-        prompt = prompt[: MAX_TASK_CHARS - 1] + "}"
-    return prompt
+    for key in ("recent_trials", "recent_rejections"):
+        items = trimmed.get(key)
+        if isinstance(items, list) and len(items) > 1:
+            while len(items) > 1 and len(prefix + _encode_context(trimmed)) > MAX_TASK_CHARS:
+                items = items[1:]
+                trimmed[key] = items
+    prompt = prefix + _encode_context(trimmed)
+    if len(prompt) <= MAX_TASK_CHARS:
+        return prompt
+    raise ValueError(f"formatted task prompt exceeds {MAX_TASK_CHARS} characters")
+
+
+def _attach_size_context(
+    context: dict[str, Any],
+    *,
+    incumbent_size_bytes: int | None,
+    max_source_bytes: int | None,
+    recent_rejections: Sequence[Mapping[str, Any]],
+) -> None:
+    if incumbent_size_bytes is not None:
+        context["incumbent_size_bytes"] = incumbent_size_bytes
+    if max_source_bytes is not None:
+        context["max_source_bytes"] = max_source_bytes
+    if incumbent_size_bytes is not None and max_source_bytes is not None:
+        context["remaining_source_bytes"] = max(0, max_source_bytes - incumbent_size_bytes)
+    if recent_rejections:
+        context["recent_rejections"] = list(recent_rejections)
 
 
 def build_strategist_prompt(
@@ -100,6 +126,11 @@ def build_strategist_prompt(
     stalled_trials: int = 0,
     remaining_calls: int | None = None,
     prompts_dir: Path | None = None,
+    incumbent_size_bytes: int | None = None,
+    max_source_bytes: int | None = None,
+    recent_rejections: Sequence[Mapping[str, Any]] = (),
+    last_attempt_improved: bool = False,
+    explore_after_stalls: int = 2,
 ) -> str:
     """Build the versioned Strategist (Neon, --mode plan) prompt."""
     instructions = load_role_prompt("strategist", prompts_dir)
@@ -111,10 +142,18 @@ def build_strategist_prompt(
         "incumbent_hash": incumbent_hash,
         "incumbent_score": incumbent_score,
         "stalled_trials": stalled_trials,
+        "last_attempt_improved": last_attempt_improved,
+        "explore_after_stalls": explore_after_stalls,
         "recent_trials": list(recent_trials[-6:]),
         "operator_instructions": list(active_instructions),
         "remaining_calls": remaining_calls,
     }
+    _attach_size_context(
+        context,
+        incumbent_size_bytes=incumbent_size_bytes,
+        max_source_bytes=max_source_bytes,
+        recent_rejections=recent_rejections,
+    )
     return _format_task_prompt("role=strategist mode=plan", instructions, context)
 
 
@@ -129,6 +168,9 @@ def build_designer_prompt(
     recent_trials: Sequence[Mapping[str, Any]],
     active_instructions: Sequence[Mapping[str, Any]],
     prompts_dir: Path | None = None,
+    incumbent_size_bytes: int | None = None,
+    max_source_bytes: int | None = None,
+    recent_rejections: Sequence[Mapping[str, Any]] = (),
 ) -> str:
     """Build the versioned Algorithmic Designer (Carbon, --mode plan) prompt."""
     instructions = load_role_prompt("designer", prompts_dir)
@@ -138,10 +180,16 @@ def build_designer_prompt(
         "entrypoint": entrypoint,
         "incumbent_hash": incumbent_hash,
         "incumbent_score": incumbent_score,
-        "strategy_brief": strategy_brief[:1024],
+        "strategy_brief": strategy_brief,
         "recent_trials": list(recent_trials[-6:]),
         "operator_instructions": list(active_instructions),
     }
+    _attach_size_context(
+        context,
+        incumbent_size_bytes=incumbent_size_bytes,
+        max_source_bytes=max_source_bytes,
+        recent_rejections=recent_rejections,
+    )
     return _format_task_prompt("role=designer mode=plan", instructions, context)
 
 
@@ -159,6 +207,9 @@ def build_coding_task_prompt(
     strategy_brief: str | None = None,
     design_proposal: str | None = None,
     prompts_dir: Path | None = None,
+    incumbent_size_bytes: int | None = None,
+    max_source_bytes: int | None = None,
+    recent_rejections: Sequence[Mapping[str, Any]] = (),
 ) -> str:
     """Build the versioned Implementer (--mode accept-edits) prompt."""
     instructions = load_role_prompt("implementer", prompts_dir)
@@ -173,10 +224,16 @@ def build_coding_task_prompt(
         "operator_instructions": list(active_instructions),
         "remaining_calls": remaining_calls,
     }
+    _attach_size_context(
+        context,
+        incumbent_size_bytes=incumbent_size_bytes,
+        max_source_bytes=max_source_bytes,
+        recent_rejections=recent_rejections,
+    )
     if strategy_brief:
-        context["strategy_brief"] = strategy_brief[:1024]
+        context["strategy_brief"] = strategy_brief
     if design_proposal:
-        context["design_proposal"] = design_proposal[:1200]
+        context["design_proposal"] = design_proposal
     return _format_task_prompt("role=implementer mode=accept-edits", instructions, context)
 
 

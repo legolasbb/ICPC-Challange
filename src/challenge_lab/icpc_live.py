@@ -17,7 +17,7 @@ import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -33,7 +33,7 @@ from .antigravity import (
     Status,
 )
 from .clock import SystemClock
-from .contracts import CampaignMode, JobPacket, Role
+from .contracts import CampaignMode, JobPacket, Role, _read_time
 from .control import Action, utc_text
 from .cpp_runner import CppRunner, DockerCppRunner, LocalCppRunner, RoutingEvaluator
 from .evaluation import CaseStatus, Decision, PairedEvaluation
@@ -53,7 +53,7 @@ from .prompts import (
 )
 from .provider_budget import BudgetReason, PoolPolicy, ProviderBudget
 from .provider_store import SQLiteBudgetStore
-from .runner import CandidateSource
+from .runner import MAX_SOURCE_BYTES, CandidateSource
 from .store import Store, digest, json_text
 from .workspace import (
     WorkspaceSecurityError,
@@ -68,6 +68,22 @@ DEFAULT_ICPC_PROMPTS = REPO_ROOT / "prompts" / "icpc_routing"
 _BUDGET_STOP_REASONS = {BudgetReason.EXHAUSTED, BudgetReason.RESERVE_REQUIRED}
 _COOLDOWN_REASONS = {BudgetReason.COOLDOWN, Status.THROTTLED}
 _AUTH_REASONS = {BudgetReason.AUTH_REQUIRED, Status.AUTH_REQUIRED}
+_TRANSIENT_FAILURE_REASONS = {
+    Status.CRASH.value,
+    Status.TIMEOUT.value,
+    Status.MALFORMED.value,
+    Status.OUTPUT_LIMIT.value,
+}
+_QUOTA_WAIT_REASONS = {
+    Status.THROTTLED.value,
+    BudgetReason.COOLDOWN.value,
+    BudgetReason.QUOTA_UNKNOWN.value,
+    "quota_exhausted",
+}
+_DEFAULT_WORKER_MAX_OUTPUT_BYTES = 262144
+_COOLDOWN_RESET_BUFFER_SECONDS = 15
+_COOLDOWN_POLL_SECONDS = 60
+_TRANSIENT_RETRY_BACKOFF_SECONDS = 15
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +100,8 @@ class _StepRequest:
     stalled_trials: int
     remaining_calls: int | None
     candidate_dir: Path
+    recent_rejections: tuple[dict[str, object], ...] = ()
+    last_attempt_improved: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +122,9 @@ class _StepResult:
     eval_report: str = ""
     coding_role: Role = Role.IMPLEMENTER
     failed_attempt: Attempt | None = None
+    retry_after: datetime | None = None
+    error_detail: str = ""
+    reconciled_pending_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,6 +211,59 @@ def _quota_group_for_model(model: str | None) -> str | None:
     return None
 
 
+def _load_progress_state(store: Store, campaign_id: str) -> tuple[int, bool]:
+    stalled = int(
+        store.row(
+            "SELECT count(*) AS stalls FROM events WHERE campaign_id = ? "
+            "AND action IN ('candidate_rejected', 'workspace_rejected', 'workflow_rejected') "
+            "AND sequence > coalesce((SELECT max(sequence) FROM events WHERE campaign_id = ? "
+            "AND action = 'candidate_promoted'), 0)",
+            campaign_id,
+            campaign_id,
+        )["stalls"]
+    )
+    latest = store.row(
+        "SELECT action FROM events WHERE campaign_id = ? "
+        "AND action IN ('candidate_promoted', 'candidate_rejected', "
+        "'workspace_rejected', 'workflow_rejected') "
+        "ORDER BY sequence DESC LIMIT 1",
+        campaign_id,
+    )
+    last_improved = latest is not None and latest["action"] == "candidate_promoted"
+    return stalled, last_improved
+
+
+def _pool_retry_after(
+    budget: ProviderBudget, pool_name: str | None, att: Attempt | None, now: datetime
+) -> datetime | None:
+    if att is not None and att.resets_at is not None and att.resets_at > now:
+        return att.resets_at
+    candidates: list[datetime] = []
+    pools = (
+        [budget.state.pools[pool_name]]
+        if pool_name is not None and pool_name in budget.state.pools
+        else list(budget.state.pools.values())
+    )
+    for pool in pools:
+        if pool.cooldown_until is not None and pool.cooldown_until > now:
+            candidates.append(pool.cooldown_until)
+        elif pool.window_end is not None and pool.window_end > now:
+            candidates.append(pool.window_end)
+    return min(candidates) if candidates else None
+
+
+def _compact_error_detail(att: Attempt) -> str:
+    parts: list[str] = []
+    if att.exit_code is not None and att.exit_code != 0:
+        parts.append(f"exit={att.exit_code}")
+    stderr = " ".join(att.redacted_stderr.split())
+    if stderr:
+        parts.append(f"stderr={stderr[:240]}")
+    elif att.result.summary:
+        parts.append(" ".join(att.result.summary.split())[:240])
+    return " ".join(parts)
+
+
 class _AsyncStepWorker:
     """Runs slow `agy` + C++ evaluation off the main asyncio loop without touching controller DB."""
 
@@ -208,6 +282,8 @@ class _AsyncStepWorker:
         prompts_dir: Path,
         step_timeout_seconds: int = 300,
         explore_after_stalls: int = 2,
+        auto_reconcile: bool = True,
+        max_output_bytes: int = _DEFAULT_WORKER_MAX_OUTPUT_BYTES,
     ) -> None:
         self._budget_db_path = budget_db_path
         self._worker_command = worker_command
@@ -221,6 +297,8 @@ class _AsyncStepWorker:
         self._prompts_dir = prompts_dir
         self._step_timeout = step_timeout_seconds
         self._explore_after_stalls = explore_after_stalls
+        self._auto_reconcile = auto_reconcile
+        self._max_output_bytes = max_output_bytes
 
         self._inbox: queue.Queue[_StepRequest | None] = queue.Queue()
         self._outbox: queue.Queue[_StepResult] = queue.Queue()
@@ -274,6 +352,7 @@ class _AsyncStepWorker:
                 self._worker_workspace,
                 clock,
                 timeout_seconds=self._step_timeout,
+                max_output_bytes=self._max_output_bytes,
             )
             worker.preflight(
                 version=self._agy_version,
@@ -301,29 +380,31 @@ class _AsyncStepWorker:
                 req = self._inbox.get()
                 if req is None:
                     break
-                now = clock.now()
-                needs_usage = budget.state.usage is None or any(
-                    (
-                        (ps := budget.state.pools.get(pool_name)) is None
-                        or not ps.quota_known
-                        or ps.window_end is None
-                        or now >= ps.window_end
+                if self._auto_reconcile and budget.state.pending is not None:
+                    stale_id = budget.state.pending.attempt_id
+                    budget.reconcile(stale_id)
+                    print(
+                        f"icpc-live: auto-reconciled stale pending attempt {stale_id}",
+                        file=sys.stderr,
+                        flush=True,
                     )
-                    for pool_name in self._pool_policies
-                )
-                if needs_usage and budget.state.pending is None and not budget.state.auth_required:
+                if budget.state.pending is None and not budget.state.auth_required:
                     try:
                         provider.refresh_usage()
                     except Exception:
                         pass
-                result = self._execute_step(req, provider, clock)
+                result = self._execute_step(req, provider, budget, clock)
                 self._outbox.put(result)
         finally:
             if db is not None:
                 db.close()
 
     def _execute_step(
-        self, req: _StepRequest, provider: AntigravityProvider, clock: SystemClock
+        self,
+        req: _StepRequest,
+        provider: AntigravityProvider,
+        budget: ProviderBudget,
+        clock: SystemClock,
     ) -> _StepResult:
         prepare_candidate_workspace({"solution.cpp": req.incumbent_bytes}, req.candidate_dir)
         records: list[tuple[JobPacket, Attempt, str]] = []
@@ -332,6 +413,7 @@ class _AsyncStepWorker:
         strategy_brief: str | None = None
         design_proposal: str | None = None
         used_designer = False
+        incumbent_size_bytes = len(req.incumbent_bytes)
 
         def call_role(
             role: Role,
@@ -370,6 +452,7 @@ class _AsyncStepWorker:
             )
             att = provider.run_attempt(pkt, workspace=req.candidate_dir, agent_mode=mode)
             records.append((pkt, att, family_id))
+            detail = _compact_error_detail(att) if att.status is not Status.SUCCESS else ""
             self._progress.put(
                 _ProgressEvent(
                     event_type="stage_done",
@@ -383,15 +466,69 @@ class _AsyncStepWorker:
                     purpose=purpose,
                     elapsed_seconds=time.monotonic() - started,
                     status=att.status.value,
+                    detail=detail,
                 )
             )
             return pkt, att
 
-        def failed(att: Attempt) -> _StepResult:
+        def failed(att: Attempt, role: Role) -> _StepResult:
             code = att.status
+            binding = self._role_models.get(role)
+            pool_name = binding.pool if binding is not None else None
+            reconciled_id: str | None = None
+            detail = _compact_error_detail(att)
+
+            # AntigravityWorker._execute always kills and waits on the subprocess before returning,
+            # so a pending reservation after an ambiguous exit represents a finished dead process.
+            if self._auto_reconcile and att.reconciliation_required:
+                pending = budget.state.pending
+                if pending is not None:
+                    reconciled_id = pending.attempt_id
+                    budget.reconcile(reconciled_id)
+                if not budget.state.auth_required:
+                    try:
+                        provider.refresh_usage()
+                    except Exception:
+                        pass
+                pool_state = budget.state.pools.get(pool_name) if pool_name else None
+                policy = self._pool_policies.get(pool_name) if pool_name else None
+                if (
+                    pool_state is not None
+                    and policy is not None
+                    and (
+                        pool_state.cooldown_until is not None
+                        or pool_state.unknown_cooldown
+                        or (
+                            pool_state.remaining is not None
+                            and pool_state.remaining <= policy.reserve_calls
+                        )
+                    )
+                ):
+                    retry_after = _pool_retry_after(budget, pool_name, att, clock.now())
+                    return _StepResult(
+                        status="cooldown",
+                        reason="quota_exhausted",
+                        incumbent_hash=req.incumbent_hash,
+                        family_id=req.family_id,
+                        candidate_dir=req.candidate_dir,
+                        provider_records=tuple(records),
+                        instruction_ids=(),
+                        strategy_action=strategy_action,
+                        used_designer=used_designer,
+                        failed_attempt=att,
+                        retry_after=retry_after,
+                        error_detail=detail,
+                        reconciled_pending_id=reconciled_id,
+                    )
+
+            retry_after: datetime | None = None
+            if code in _COOLDOWN_REASONS | _BUDGET_STOP_REASONS | {BudgetReason.QUOTA_UNKNOWN}:
+                retry_after = _pool_retry_after(budget, pool_name, att, clock.now())
             if code in _BUDGET_STOP_REASONS:
                 st = "stopped"
-            elif code in _COOLDOWN_REASONS or code in _AUTH_REASONS or att.reconciliation_required:
+            elif code in _COOLDOWN_REASONS:
+                st = "cooldown"
+            elif code in _AUTH_REASONS or att.reconciliation_required:
                 st = "blocked"
             elif code is Status.MODE_BLOCKED:
                 st = "paused"
@@ -408,6 +545,9 @@ class _AsyncStepWorker:
                 strategy_action=strategy_action,
                 used_designer=used_designer,
                 failed_attempt=att,
+                retry_after=retry_after,
+                error_detail=detail,
+                reconciled_pending_id=reconciled_id,
             )
 
         # 1. Strategist (Neon, --mode plan)
@@ -424,6 +564,11 @@ class _AsyncStepWorker:
                 stalled_trials=req.stalled_trials,
                 remaining_calls=req.remaining_calls,
                 prompts_dir=self._prompts_dir,
+                incumbent_size_bytes=incumbent_size_bytes,
+                max_source_bytes=MAX_SOURCE_BYTES,
+                recent_rejections=req.recent_rejections,
+                last_attempt_improved=req.last_attempt_improved,
+                explore_after_stalls=self._explore_after_stalls,
             )
             _, strat_att = call_role(
                 Role.ORCHESTRATOR,
@@ -434,12 +579,14 @@ class _AsyncStepWorker:
                 purpose="[1/4] Strategist (Neon): reviewing solution.cpp & choosing EXPLORE/REFINE",
             )
             if strat_att.status is not Status.SUCCESS:
-                return failed(strat_att)
+                return failed(strat_att, Role.ORCHESTRATOR)
             strategy_action, strategy_brief = parse_strategist_action(
                 strat_att.result.summary,
                 stalled_trials=req.stalled_trials,
                 explore_after_stalls=self._explore_after_stalls,
             )
+            if req.last_attempt_improved and strategy_action == "explore":
+                strategy_action = "refine"
             if strategy_action == "stop":
                 return _StepResult(
                     status="stopped",
@@ -453,10 +600,14 @@ class _AsyncStepWorker:
                     agent_summary=strategy_brief,
                 )
 
-        # 2. Algorithmic Designer (Carbon, --mode plan) when exploring or stalled
-        should_design = provider.has_role(Role.RESEARCHER) and (
-            strategy_action == "explore"
-            or (strategy_action is None and req.stalled_trials >= self._explore_after_stalls)
+        # 2. Algorithmic Designer (Carbon, --mode plan) only when we stopped improving / stalled
+        should_design = (
+            not req.last_attempt_improved
+            and provider.has_role(Role.RESEARCHER)
+            and (
+                strategy_action == "explore"
+                or (strategy_action is None and req.stalled_trials >= self._explore_after_stalls)
+            )
         )
         if should_design:
             design_prompt = build_designer_prompt(
@@ -469,6 +620,9 @@ class _AsyncStepWorker:
                 recent_trials=req.recent_trials,
                 active_instructions=req.instructions,
                 prompts_dir=self._prompts_dir,
+                incumbent_size_bytes=incumbent_size_bytes,
+                max_source_bytes=MAX_SOURCE_BYTES,
+                recent_rejections=req.recent_rejections,
             )
             _, design_att = call_role(
                 Role.RESEARCHER,
@@ -479,7 +633,7 @@ class _AsyncStepWorker:
                 purpose="[2/4] Designer (Carbon): designing C++ optimization algorithm",
             )
             if design_att.status is not Status.SUCCESS:
-                return failed(design_att)
+                return failed(design_att, Role.RESEARCHER)
             design_proposal = design_att.result.summary
             used_designer = True
 
@@ -502,6 +656,9 @@ class _AsyncStepWorker:
             strategy_brief=strategy_brief,
             design_proposal=design_proposal,
             prompts_dir=self._prompts_dir,
+            incumbent_size_bytes=incumbent_size_bytes,
+            max_source_bytes=MAX_SOURCE_BYTES,
+            recent_rejections=req.recent_rejections,
         )
         _, impl_att = call_role(
             coding_role,
@@ -512,7 +669,7 @@ class _AsyncStepWorker:
             purpose="[3/4] Implementer: editing solution.cpp in isolated workspace",
         )
         if impl_att.status is not Status.SUCCESS:
-            return failed(impl_att)
+            return failed(impl_att, coding_role)
 
         # 4. Verify workspace safety
         try:
@@ -607,7 +764,7 @@ def _commit_step_result(
         store.db.execute("DELETE FROM jobs WHERE id = ?", (live_id,))
         for pkt, att, fam in res.provider_records:
             launched = att.exit_code is not None or att.reconciliation_required
-            input_data = {"hypothesis": att.result.summary[:256], "role": str(pkt.role)}
+            input_data = {"hypothesis": att.result.summary[:1024], "role": str(pkt.role)}
             store.db.execute(
                 "INSERT INTO jobs(id, campaign_id, role, parent_job_id, parent_hash, input_hash, "
                 "priority, kind, family_id, input, state, reason, attempt_limit, attempt_number, "
@@ -655,8 +812,9 @@ def _commit_step_result(
     if res.failed_attempt is not None:
         att = res.failed_attempt
         clock_now = store.clock.now()
-        if att.status in _COOLDOWN_REASONS:
-            reset_at = att.resets_at if att.resets_at and att.resets_at > clock_now else None
+        if res.status == "cooldown" or att.status in _COOLDOWN_REASONS:
+            reset_candidate = res.retry_after or att.resets_at
+            reset_at = reset_candidate if reset_candidate and reset_candidate > clock_now else None
             store.record_provider_observation(
                 campaign_id,
                 "cooldown",
@@ -684,7 +842,7 @@ def _commit_step_result(
     }
     eval_job_id = f"icpc:eval:{uuid4().hex[:12]}"
     input_data = {
-        "hypothesis": f"{res.eval_report} | {(res.agent_summary or '')[:220]}",
+        "hypothesis": f"{res.eval_report} | {(res.agent_summary or '')[:1024]}",
         "strategy_action": res.strategy_action,
         "used_designer": res.used_designer,
         "workspace_hash": res.workspace_hash,
@@ -861,7 +1019,13 @@ def _bootstrap_cpp_baseline(
     return total_points
 
 
-def _build_step_request(store: Store, campaign_id: str, stalled_trials: int) -> _StepRequest | None:
+def _build_step_request(
+    store: Store,
+    campaign_id: str,
+    stalled_trials: int,
+    *,
+    last_attempt_improved: bool = False,
+) -> _StepRequest | None:
     apply_pending(store)
     campaign = store.campaign(campaign_id)
     mode = CampaignMode(campaign["mode"])
@@ -911,9 +1075,23 @@ def _build_step_request(store: Store, campaign_id: str, stalled_trials: int) -> 
             "points": round(float(row["raw_score"]), 4) if row["raw_score"] is not None else 0.0,
             "valid": bool(row["validated"]),
             "approved": bool(row["approved"]),
-            "note": (row["note"] or "")[:180],
+            "note": row["note"] or "",
         }
         for row in recent_rows
+    )
+    rejection_rows = store.db.execute(
+        "SELECT action, reason, timestamp FROM events WHERE campaign_id = ? "
+        "AND action IN ('workflow_rejected', 'workspace_rejected') "
+        "ORDER BY sequence DESC LIMIT 4",
+        (campaign_id,),
+    ).fetchall()
+    recent_rejections = tuple(
+        {
+            "action": row["action"],
+            "reason": row["reason"] or "",
+            "timestamp": row["timestamp"],
+        }
+        for row in rejection_rows
     )
     inst_rows = store.db.execute(
         "SELECT id, priority, text, state FROM instructions "
@@ -939,6 +1117,8 @@ def _build_step_request(store: Store, campaign_id: str, stalled_trials: int) -> 
         stalled_trials=stalled_trials,
         remaining_calls=remaining_calls,
         candidate_dir=store.workspaces / f"cand-{uuid4().hex[:12]}",
+        recent_rejections=recent_rejections,
+        last_attempt_improved=last_attempt_improved,
     )
 
 
@@ -1075,6 +1255,7 @@ def run_icpc_demo() -> dict[str, Any]:
 
                     current_mode = [CampaignMode.PAUSED]
                     stalled = [0]
+                    last_improved = [False]
                     halted = [False]
 
                     worker_thread = _AsyncStepWorker(
@@ -1108,8 +1289,10 @@ def run_icpc_demo() -> dict[str, Any]:
                         res = worker_thread.poll_result()
                         if res is not None:
                             status, promoted = _commit_step_result(store, campaign_id, res, 30)
-                            stalled[0] = 0 if promoted else stalled[0] + 1
-                            if status in {"stopped", "blocked"}:
+                            if status in {"promoted", "kept_incumbent", "rejected"}:
+                                stalled[0] = 0 if promoted else stalled[0] + 1
+                                last_improved[0] = promoted
+                            if status in {"stopped", "blocked", "cooldown"}:
                                 halted[0] = True
                             step_log.append(
                                 {
@@ -1120,7 +1303,12 @@ def run_icpc_demo() -> dict[str, Any]:
                                 }
                             )
                         if not worker_thread.busy and not halted[0]:
-                            req = _build_step_request(store, campaign_id, stalled[0])
+                            req = _build_step_request(
+                                store,
+                                campaign_id,
+                                stalled[0],
+                                last_attempt_improved=last_improved[0],
+                            )
                             if req is not None:
                                 worker_thread.submit(req)
 
@@ -1341,9 +1529,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
 
         current_mode = [CampaignMode(store.campaign(args.campaign)["mode"])]
-        stalled = [0]
+        init_stalled, init_improved = _load_progress_state(store, args.campaign)
+        stalled = [init_stalled]
+        last_improved = [init_improved]
         consecutive_tool_denials = [0]
+        consecutive_transient_failures = [0]
         supervised_pending = [False]
+        cooldown_until: list[datetime | None] = [None]
 
         shared_group = _quota_group_for_model(args.neon_model or args.carbon_model)
         impl_group = _quota_group_for_model(args.implementer_model)
@@ -1376,8 +1568,21 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         def on_tick() -> None:
             apply_pending(store)
-            mode = CampaignMode(store.campaign(args.campaign)["mode"])
+            campaign_row = store.campaign(args.campaign)
+            mode = CampaignMode(campaign_row["mode"])
             current_mode[0] = mode
+            if cooldown_until[0] is not None:
+                if mode not in {CampaignMode.AUTONOMOUS, CampaignMode.SUPERVISED}:
+                    cooldown_until[0] = None
+                    _clear_live_stage(store, args.campaign)
+                elif clock.now() >= cooldown_until[0]:
+                    cooldown_until[0] = None
+                    _clear_live_stage(store, args.campaign)
+                    print(
+                        "icpc-live: cooldown/backoff elapsed; resuming autonomous loop",
+                        file=sys.stderr,
+                        flush=True,
+                    )
             for ev in worker.poll_progress():
                 stamp = time.strftime("%H:%M:%S", time.gmtime())
                 if ev.event_type == "stage_start":
@@ -1400,19 +1605,125 @@ def main(argv: Sequence[str] | None = None) -> int:
             res = worker.poll_result()
             if res is not None:
                 status, promoted = _commit_step_result(store, args.campaign, res, args.step_timeout)
-                stalled[0] = 0 if promoted else stalled[0] + 1
+                if status in {"promoted", "kept_incumbent", "rejected"}:
+                    stalled[0] = 0 if promoted else stalled[0] + 1
+                    last_improved[0] = promoted
+                    consecutive_transient_failures[0] = 0
+                reconcile_note = (
+                    f" reconciled={res.reconciled_pending_id}" if res.reconciled_pending_id else ""
+                )
+                detail_note = f" {res.error_detail}" if res.error_detail else ""
                 print(
                     f"icpc-live: step={status} reason={res.reason} designer={res.used_designer} "
-                    f"{res.eval_report}",
+                    f"{res.eval_report}{reconcile_note}{detail_note}",
                     file=sys.stderr,
+                    flush=True,
                 )
                 if res.reason == Status.TOOL_DENIED.value:
                     consecutive_tool_denials[0] += 1
                 else:
                     consecutive_tool_denials[0] = 0
-                should_pause_on_block = status in {"stopped", "blocked"} and (
-                    res.reason != Status.TOOL_DENIED.value or consecutive_tool_denials[0] >= 3
+
+                is_quota_wait = (
+                    status == "cooldown"
+                    or res.reason in _QUOTA_WAIT_REASONS
+                    or (
+                        res.reason
+                        in {BudgetReason.EXHAUSTED.value, BudgetReason.RESERVE_REQUIRED.value}
+                        and res.retry_after is not None
+                    )
                 )
+                is_transient_failure = (
+                    status == "blocked" and res.reason in _TRANSIENT_FAILURE_REASONS
+                )
+
+                if mode is CampaignMode.AUTONOMOUS and is_quota_wait:
+                    now = clock.now()
+                    wait_until = (
+                        res.retry_after + timedelta(seconds=_COOLDOWN_RESET_BUFFER_SECONDS)
+                        if res.retry_after is not None and res.retry_after > now
+                        else now + timedelta(seconds=_COOLDOWN_POLL_SECONDS)
+                    )
+                    deadline = _read_time(campaign_row["deadline"])
+                    if wait_until >= deadline:
+                        should_pause_on_block = True
+                    else:
+                        should_pause_on_block = False
+                        cooldown_until[0] = wait_until
+                        store.record_provider_observation(
+                            args.campaign,
+                            "cooldown",
+                            source="icpc_live",
+                            observed_at=now,
+                            reset_at=wait_until,
+                        )
+                        wait_secs = max(60, int((wait_until - now).total_seconds()) + 60)
+                        _set_live_stage(
+                            store,
+                            args.campaign,
+                            _ProgressEvent(
+                                event_type="stage_start",
+                                stage="cooldown",
+                                role="orchestrator",
+                                kind="provider",
+                                family_id=res.family_id,
+                                incumbent_hash=res.incumbent_hash,
+                                workspace=res.candidate_dir.name,
+                                model_id=None,
+                                purpose=(
+                                    f"Cooldown ({res.reason}): waiting until "
+                                    f"{utc_text(wait_until)} for quota reset (auto-resume)"
+                                ),
+                            ),
+                            timeout_seconds=wait_secs,
+                        )
+                        print(
+                            f"icpc-live: quota/cooldown ({res.reason}); "
+                            f"waiting until {utc_text(wait_until)} to auto-resume",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                elif mode is CampaignMode.AUTONOMOUS and is_transient_failure:
+                    consecutive_transient_failures[0] += 1
+                    if consecutive_transient_failures[0] < 3:
+                        should_pause_on_block = False
+                        now = clock.now()
+                        wait_until = now + timedelta(seconds=_TRANSIENT_RETRY_BACKOFF_SECONDS)
+                        cooldown_until[0] = wait_until
+                        _set_live_stage(
+                            store,
+                            args.campaign,
+                            _ProgressEvent(
+                                event_type="stage_start",
+                                stage="recovering",
+                                role="orchestrator",
+                                kind="provider",
+                                family_id=res.family_id,
+                                incumbent_hash=res.incumbent_hash,
+                                workspace=res.candidate_dir.name,
+                                model_id=None,
+                                purpose=(
+                                    f"Recovering from transient {res.reason} "
+                                    f"({consecutive_transient_failures[0]}/3); "
+                                    f"retrying at {utc_text(wait_until)}"
+                                ),
+                            ),
+                            timeout_seconds=120,
+                        )
+                        print(
+                            f"icpc-live: transient {res.reason} "
+                            f"({consecutive_transient_failures[0]}/3); "
+                            f"backing off until {utc_text(wait_until)}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    else:
+                        should_pause_on_block = True
+                else:
+                    should_pause_on_block = status in {"stopped", "blocked", "cooldown"} and (
+                        res.reason != Status.TOOL_DENIED.value or consecutive_tool_denials[0] >= 3
+                    )
+
                 if should_pause_on_block:
                     with store.write():
                         store.db.execute(
@@ -1428,9 +1739,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     current_mode[0] = CampaignMode.PAUSED
                     mode = CampaignMode.PAUSED
                     supervised_pending[0] = False
+                    cooldown_until[0] = None
                     print(
                         f"icpc-live: paused campaign={args.campaign} after {status} ({res.reason})",
                         file=sys.stderr,
+                        flush=True,
                     )
                 elif mode is CampaignMode.SUPERVISED and supervised_pending[0]:
                     # Pause automatically after 1 supervised cycle so operator can review.
@@ -1443,8 +1756,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                     current_mode[0] = CampaignMode.PAUSED
                     mode = CampaignMode.PAUSED
                     supervised_pending[0] = False
-            if not worker.busy and mode in {CampaignMode.AUTONOMOUS, CampaignMode.SUPERVISED}:
-                req = _build_step_request(store, args.campaign, stalled[0])
+            if (
+                not worker.busy
+                and cooldown_until[0] is None
+                and mode in {CampaignMode.AUTONOMOUS, CampaignMode.SUPERVISED}
+            ):
+                req = _build_step_request(
+                    store,
+                    args.campaign,
+                    stalled[0],
+                    last_attempt_improved=last_improved[0],
+                )
                 if req is not None:
                     supervised_pending[0] = mode is CampaignMode.SUPERVISED
                     worker.submit(req)

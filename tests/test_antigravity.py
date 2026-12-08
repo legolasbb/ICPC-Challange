@@ -680,3 +680,155 @@ class BudgetStorageTests(unittest.TestCase):
         cancel_attempt = _interpret(job, binding, _ProcessResult(cancelled, b"", 55.0, 0), NOW)
         self.assertIs(cancel_attempt.status, Status.TOOL_DENIED)
         self.assertFalse(cancel_attempt.reconciliation_required)
+
+    def test_interpret_classifies_quota_limit_messages_as_throttled_without_reconcile_lock(
+        self,
+    ) -> None:
+        from challenge_lab.antigravity import _interpret, _ProcessResult
+
+        job = JobPacket(
+            job_id="agy:quota:1",
+            campaign_id="icpc",
+            role=Role.IMPLEMENTER,
+            parent_hash="a" * 64,
+            spec_hash="b" * 64,
+            task="Improve solution.cpp.",
+            deadline=NOW + timedelta(seconds=60),
+        )
+        binding = ModelBinding("gemini-4-hydrogen-high", "implementer")
+        reset_iso = "2050-01-01T03:00:00Z"
+
+        # Case 1: JSON error envelope with human-readable 5-hour limit message.
+        stdout_json = json.dumps(
+            {
+                "status": "ERROR",
+                "response": f"You have hit your 5-hour limit. It will refresh at {reset_iso}.",
+            }
+        ).encode("utf-8")
+        att1 = _interpret(job, binding, _ProcessResult(stdout_json, b"", 1.2, 1), NOW)
+        self.assertIs(att1.status, Status.THROTTLED)
+        self.assertFalse(att1.reconciliation_required)
+        self.assertEqual(att1.resets_at, datetime.fromisoformat(reset_iso))
+
+        # Case 2: Non-JSON crash output on stderr when quota/rate limit is reached.
+        stderr_limit = f"Error: HTTP 429 quota exceeded; resets at {reset_iso}\n".encode("utf-8")
+        att2 = _interpret(job, binding, _ProcessResult(b"", stderr_limit, 0.8, 1), NOW)
+        self.assertIs(att2.status, Status.THROTTLED)
+        self.assertFalse(att2.reconciliation_required)
+        self.assertEqual(att2.resets_at, datetime.fromisoformat(reset_iso))
+
+        # Case 3: Structured QUOTA_EXCEEDED error dict with reset_time field.
+        stdout_err = json.dumps(
+            {
+                "status": "FAILED",
+                "error": {
+                    "code": "QUOTA_EXCEEDED",
+                    "message": "Five hour limit reached",
+                    "reset_time": reset_iso,
+                },
+            }
+        ).encode("utf-8")
+        att3 = _interpret(job, binding, _ProcessResult(stdout_err, b"", 0.5, 1), NOW)
+        self.assertIs(att3.status, Status.THROTTLED)
+        self.assertFalse(att3.reconciliation_required)
+        self.assertEqual(att3.resets_at, datetime.fromisoformat(reset_iso))
+
+    def test_interpret_preserves_long_agent_response_without_4096_truncation(self) -> None:
+        from challenge_lab.antigravity import _interpret, _ProcessResult
+
+        job = JobPacket(
+            job_id="agy:long:1",
+            campaign_id="icpc",
+            role=Role.RESEARCHER,
+            parent_hash="a" * 64,
+            spec_hash="b" * 64,
+            task="Design algorithm.",
+            deadline=NOW + timedelta(seconds=60),
+        )
+        binding = ModelBinding("gemini-4-carbon-high", "shared")
+        long_design = "APPROACH: hybrid\n" + ("DETAIL: " + ("x" * 100) + "\n") * 120
+        self.assertGreater(len(long_design), 12000)
+        stdout = json.dumps(
+            {
+                "conversation_id": "long-conv-1",
+                "status": "SUCCESS",
+                "response": long_design,
+                "duration_seconds": 5.0,
+                "num_turns": 2,
+            }
+        ).encode("utf-8")
+        attempt = _interpret(
+            job,
+            binding,
+            _ProcessResult(stdout, b"", 5.0, 0),
+            NOW,
+            max_output_bytes=262144,
+        )
+        self.assertIs(attempt.status, Status.SUCCESS)
+        self.assertEqual(attempt.result.summary, long_design.strip())
+
+    def test_parse_usage_group_reset_handles_fresh_5h_and_exhausted_weekly(self) -> None:
+        # 5h bucket reset to 100% (epoch reset_time) while weekly is 65% (5 days away):
+        # group reset should use the 5h window (+5h), not 5 days away.
+        fresh_5h = json.dumps(
+            {
+                "status": "SUCCESS",
+                "command": {
+                    "name": "usage",
+                    "data": {
+                        "groups": [
+                            {
+                                "name": "Gemini Models",
+                                "buckets": [
+                                    {
+                                        "id": "gemini-weekly",
+                                        "remaining_fraction": 0.65,
+                                        "reset_time": "2050-01-06T00:00:00Z",
+                                    },
+                                    {
+                                        "id": "gemini-5h",
+                                        "remaining_fraction": 1.0,
+                                        "reset_time": "1970-01-01T00:00:00Z",
+                                    },
+                                ],
+                            }
+                        ]
+                    },
+                },
+            }
+        )
+        snap = parse_usage(fresh_5h, NOW)
+        self.assertEqual(snap.quotas["gemini"].remaining, 650)
+        self.assertEqual(snap.quotas["gemini"].resets_at, NOW + timedelta(hours=5))
+
+        # Weekly bucket exhausted (0%) while 5h has quota: binding reset is weekly reset.
+        exhausted_weekly = json.dumps(
+            {
+                "status": "SUCCESS",
+                "command": {
+                    "name": "usage",
+                    "data": {
+                        "groups": [
+                            {
+                                "name": "Gemini Models",
+                                "buckets": [
+                                    {
+                                        "id": "gemini-weekly",
+                                        "remaining_fraction": 0.0,
+                                        "reset_time": "2050-01-06T00:00:00Z",
+                                    },
+                                    {
+                                        "id": "gemini-5h",
+                                        "remaining_fraction": 0.5,
+                                        "reset_time": "2050-01-01T03:00:00Z",
+                                    },
+                                ],
+                            }
+                        ]
+                    },
+                },
+            }
+        )
+        snap2 = parse_usage(exhausted_weekly, NOW)
+        self.assertEqual(snap2.quotas["gemini"].remaining, 0)
+        self.assertEqual(snap2.quotas["gemini"].resets_at, datetime(2050, 1, 6, tzinfo=UTC))
