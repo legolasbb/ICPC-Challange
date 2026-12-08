@@ -141,6 +141,7 @@ class _ProgressEvent:
     elapsed_seconds: float | None = None
     status: str | None = None
     detail: str = ""
+    timeout_seconds: int | None = None
 
 
 def _live_job_id(campaign_id: str) -> str:
@@ -281,6 +282,7 @@ class _AsyncStepWorker:
         mode_getter: Any,
         prompts_dir: Path,
         step_timeout_seconds: int = 300,
+        implementer_timeout_seconds: int | None = None,
         explore_after_stalls: int = 2,
         auto_reconcile: bool = True,
         max_output_bytes: int = _DEFAULT_WORKER_MAX_OUTPUT_BYTES,
@@ -296,6 +298,11 @@ class _AsyncStepWorker:
         self._mode_getter = mode_getter
         self._prompts_dir = prompts_dir
         self._step_timeout = step_timeout_seconds
+        self._implementer_timeout = (
+            min(step_timeout_seconds * 2, 3600)
+            if implementer_timeout_seconds is None
+            else implementer_timeout_seconds
+        )
         self._explore_after_stalls = explore_after_stalls
         self._auto_reconcile = auto_reconcile
         self._max_output_bytes = max_output_bytes
@@ -351,7 +358,7 @@ class _AsyncStepWorker:
                 self._worker_command,
                 self._worker_workspace,
                 clock,
-                timeout_seconds=self._step_timeout,
+                timeout_seconds=max(self._step_timeout, self._implementer_timeout),
                 max_output_bytes=self._max_output_bytes,
             )
             worker.preflight(
@@ -426,6 +433,11 @@ class _AsyncStepWorker:
         ) -> tuple[JobPacket, Attempt]:
             binding = self._role_models.get(role)
             model_id = binding.model if binding is not None else None
+            role_timeout = (
+                self._implementer_timeout
+                if role in {Role.IMPLEMENTER, Role.SENIOR}
+                else self._step_timeout
+            )
             self._progress.put(
                 _ProgressEvent(
                     event_type="stage_start",
@@ -437,6 +449,7 @@ class _AsyncStepWorker:
                     workspace=req.candidate_dir.name,
                     model_id=model_id,
                     purpose=purpose,
+                    timeout_seconds=role_timeout,
                 )
             )
             started = time.monotonic()
@@ -447,7 +460,7 @@ class _AsyncStepWorker:
                 parent_hash=req.incumbent_hash,
                 spec_hash=req.spec_hash,
                 task=task,
-                deadline=clock.now() + timedelta(seconds=self._step_timeout),
+                deadline=clock.now() + timedelta(seconds=role_timeout),
                 allowed_paths=("solution.cpp",),
             )
             att = provider.run_attempt(pkt, workspace=req.candidate_dir, agent_mode=mode)
@@ -752,10 +765,19 @@ class _AsyncStepWorker:
 
 
 def _commit_step_result(
-    store: Store, campaign_id: str, res: _StepResult, timeout_seconds: int
+    store: Store,
+    campaign_id: str,
+    res: _StepResult,
+    timeout_seconds: int,
+    implementer_timeout_seconds: int | None = None,
 ) -> tuple[str, bool]:
     now = store.now()
     campaign = store.campaign(campaign_id)
+    impl_timeout = (
+        min(timeout_seconds * 2, 3600)
+        if implementer_timeout_seconds is None
+        else implementer_timeout_seconds
+    )
 
     # Record provider attempts & instruction acknowledgments.
     live_id = _live_job_id(campaign_id)
@@ -764,6 +786,9 @@ def _commit_step_result(
         store.db.execute("DELETE FROM jobs WHERE id = ?", (live_id,))
         for pkt, att, fam in res.provider_records:
             launched = att.exit_code is not None or att.reconciliation_required
+            pkt_timeout = (
+                impl_timeout if pkt.role in {Role.IMPLEMENTER, Role.SENIOR} else timeout_seconds
+            )
             input_data = {"hypothesis": att.result.summary[:1024], "role": str(pkt.role)}
             store.db.execute(
                 "INSERT INTO jobs(id, campaign_id, role, parent_job_id, parent_hash, input_hash, "
@@ -797,8 +822,8 @@ def _commit_step_result(
                     "provider" if launched else "not_launched",
                     campaign["evaluation_hash"],
                     att.model,
-                    timeout_seconds,
-                    timeout_seconds,
+                    pkt_timeout,
+                    pkt_timeout,
                     65536,
                 ),
             )
@@ -1425,6 +1450,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--implementer-calls", type=int, default=40)
     parser.add_argument("--reserve-calls", type=int, default=2)
     parser.add_argument("--step-timeout", type=int, default=450)
+    parser.add_argument(
+        "--implementer-timeout",
+        type=int,
+        default=None,
+        help="Timeout in seconds for Implementer calls (defaults to 2x --step-timeout)",
+    )
     parser.add_argument("--deadline-hours", type=int, default=24)
     parser.add_argument(
         "--reconcile-pending",
@@ -1539,6 +1570,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         shared_group = _quota_group_for_model(args.neon_model or args.carbon_model)
         impl_group = _quota_group_for_model(args.implementer_model)
+        implementer_timeout = (
+            min(args.step_timeout * 2, 3600)
+            if args.implementer_timeout is None
+            else args.implementer_timeout
+        )
         worker = _AsyncStepWorker(
             budget_db_path=state_dir / "provider_budget.sqlite3",
             worker_command=(str(agy_path),),
@@ -1558,6 +1594,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             mode_getter=lambda: current_mode[0],
             prompts_dir=args.prompts_dir.absolute(),
             step_timeout_seconds=args.step_timeout,
+            implementer_timeout_seconds=implementer_timeout,
         )
         worker.start()
         print(
@@ -1586,7 +1623,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             for ev in worker.poll_progress():
                 stamp = time.strftime("%H:%M:%S", time.gmtime())
                 if ev.event_type == "stage_start":
-                    _set_live_stage(store, args.campaign, ev, args.step_timeout)
+                    _set_live_stage(
+                        store, args.campaign, ev, ev.timeout_seconds or args.step_timeout
+                    )
                     model_note = f" model={ev.model_id}" if ev.model_id else ""
                     print(
                         f"icpc-live: [{stamp}Z] {ev.purpose}{model_note}",
@@ -1604,7 +1643,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
             res = worker.poll_result()
             if res is not None:
-                status, promoted = _commit_step_result(store, args.campaign, res, args.step_timeout)
+                status, promoted = _commit_step_result(
+                    store, args.campaign, res, args.step_timeout, implementer_timeout
+                )
                 if status in {"promoted", "kept_incumbent", "rejected"}:
                     stalled[0] = 0 if promoted else stalled[0] + 1
                     last_improved[0] = promoted

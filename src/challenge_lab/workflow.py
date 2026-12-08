@@ -300,6 +300,7 @@ class CampaignWorkflow:
         prompts_dir: Path | None = None,
         explore_after_stalls: int = 2,
         step_timeout_seconds: int = 120,
+        implementer_timeout_seconds: int | None = None,
         budget: ProviderBudget | None = None,
         clock: Clock | None = None,
         observe_usage: bool = False,
@@ -316,6 +317,11 @@ class CampaignWorkflow:
         self.prompts_dir = prompts_dir
         self.explore_after_stalls = explore_after_stalls
         self.step_timeout_seconds = step_timeout_seconds
+        self.implementer_timeout_seconds = (
+            min(step_timeout_seconds * 2, 3600)
+            if implementer_timeout_seconds is None
+            else implementer_timeout_seconds
+        )
         self.budget = budget
         self.clock = clock if clock is not None else store.clock
         self.observe_usage = observe_usage
@@ -574,6 +580,7 @@ class CampaignWorkflow:
         should_stop: Callable[[], bool],
         *,
         provider: bool = True,
+        timeout_seconds: int | None = None,
     ) -> int:
         if should_stop():
             raise _DispatchBlocked("stopped", "controller_stopping")
@@ -594,7 +601,10 @@ class CampaignWorkflow:
             raise _DispatchBlocked("stopped", "trial_budget_exhausted")
         if provider and usage["calls"] >= limits["max_calls"] - limits["reserve_calls"]:
             raise _DispatchBlocked("stopped", "call_budget_exhausted")
-        timeout = min(self.step_timeout_seconds, limits["job_timeout_seconds"])
+        requested_timeout = (
+            self.step_timeout_seconds if timeout_seconds is None else timeout_seconds
+        )
+        timeout = min(requested_timeout, limits["job_timeout_seconds"])
         if usage["reserved_wall_seconds"] + timeout > limits["max_wall_seconds"]:
             raise _DispatchBlocked("stopped", "time_budget_exhausted")
         return timeout
@@ -742,7 +752,14 @@ class CampaignWorkflow:
             current = self.store.campaign(self.campaign_id)
             limits, _ = self.store.config(self.campaign_id)
             usage = self.store.campaign_usage(self.campaign_id)
-            timeout = self._step_gate(current, limits, usage, should_stop)
+            role_timeout = (
+                self.implementer_timeout_seconds
+                if role in {Role.IMPLEMENTER, Role.SENIOR}
+                else self.step_timeout_seconds
+            )
+            timeout = self._step_gate(
+                current, limits, usage, should_stop, timeout_seconds=role_timeout
+            )
             family = self._check_trial_scope(campaign, current, family_id)
             if current["mode"] == CampaignMode.SUPERVISED and not family["established"]:
                 proposal = self.store.row(
