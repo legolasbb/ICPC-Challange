@@ -1,0 +1,106 @@
+"""Tests for Multi-Agent Collaboration Routing scorer, C++ baseline, and offline C++ loop."""
+
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from challenge_lab.cpp_runner import LocalCppRunner, RoutingEvaluator
+from challenge_lab.evaluation import CaseStatus, Decision
+from challenge_lab.icpc_live import DEFAULT_BASELINE_CPP, run_icpc_demo
+from challenge_lab.icpc_routing import (
+    EXAMPLE_1_INPUT,
+    EXAMPLE_2_INPUT,
+    POINTS_SCALE,
+    build_routing_suite,
+    parse_routing_instance,
+    score_routing_output,
+)
+from challenge_lab.runner import CandidateSource
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+OFFICIAL_SCORER_CPP = REPO_ROOT / "problems" / "multi_agent_routing" / "local_scorer.cpp"
+
+
+@unittest.skipUnless(shutil.which("g++"), "g++ is required for C++ scorer/baseline tests")
+class IcpcRoutingTests(unittest.TestCase):
+    def test_python_scorer_matches_official_local_scorer_cpp_on_examples_and_invalids(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scorer_bin = root / "local_scorer"
+            subprocess.run(
+                ["g++", "-O2", "-std=c++17", str(OFFICIAL_SCORER_CPP), "-o", str(scorer_bin)],
+                check=True,
+                capture_output=True,
+                timeout=30,
+            )
+
+            cases = [
+                (EXAMPLE_1_INPUT, "2 1 3 4\n", True),
+                (EXAMPLE_2_INPUT, "2 3 1\n", True),
+                (EXAMPLE_2_INPUT, "1 2 3\n", False),  # budget exceeded
+                (EXAMPLE_1_INPUT, "2 3 1 4\n", False),  # precedence violated
+                (
+                    EXAMPLE_1_INPUT,
+                    "1 2 3 4\n",
+                    False,
+                ),  # interval violated? pos(2)=2 ok, check 4 1 2 3
+                (EXAMPLE_1_INPUT, "4 1 2 3\n", False),  # interval violated
+                (EXAMPLE_1_INPUT, "2 2 3 4\n", False),  # duplicate
+                (EXAMPLE_1_INPUT, "2 1 3 4 1\n", False),  # extra token
+            ]
+            for idx, (inst_text, out_text, _hint) in enumerate(cases):
+                inst_file = root / f"in_{idx}.txt"
+                out_file = root / f"out_{idx}.txt"
+                inst_file.write_text(inst_text, encoding="ascii")
+                out_file.write_text(out_text, encoding="ascii")
+                proc = subprocess.run(
+                    [str(scorer_bin), str(inst_file), str(out_file)],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                cpp_valid = "valid: yes" in proc.stdout
+                pts_match = re.search(r"points:\s*([0-9.]+)", proc.stdout)
+                self.assertIsNotNone(pts_match, proc.stdout)
+                assert pts_match is not None
+                cpp_points = float(pts_match.group(1))
+
+                py_score = score_routing_output(parse_routing_instance(inst_text), out_text)
+                self.assertEqual(py_score.valid, cpp_valid, f"case {idx}: {proc.stdout}")
+                self.assertAlmostEqual(py_score.points, cpp_points, places=7)
+
+    def test_cpp_baseline_compiles_and_solves_quick_suite_and_rejects_broken_cpp(self) -> None:
+        suite = build_routing_suite("quick")
+        runner = LocalCppRunner()
+        evaluator = RoutingEvaluator(suite, runner, time_limit_seconds=5.0)
+        baseline = CandidateSource(DEFAULT_BASELINE_CPP.read_bytes())
+
+        base_eval = evaluator.evaluate_baseline(baseline)
+        self.assertEqual(len(base_eval.cases), len(suite.cases))
+        for case in base_eval.cases:
+            self.assertIs(case.status, CaseStatus.OK, f"{case.case_id}: {case.diagnostic}")
+            self.assertGreater(case.toy_score or 0, 0)
+        total_pts = (base_eval.aggregate or 0) / POINTS_SCALE
+        self.assertGreater(total_pts, 100.0)
+
+        # Broken C++ candidate fails build and returns INVALID_CHALLENGER cleanly.
+        broken = CandidateSource(b"int main() { broken syntax }\n")
+        pair = evaluator.evaluate_pair(baseline, broken)
+        self.assertIs(pair.comparison.decision, Decision.INVALID_CHALLENGER)
+
+    def test_offline_cpp_e2e_demo_promotes_and_exports_verified_solution_cpp(self) -> None:
+        summary = run_icpc_demo()
+        self.assertGreater(summary["baseline_points"], 100.0)
+        self.assertTrue(summary["promoted"])
+        self.assertGreater(summary["final_points"], summary["baseline_points"])
+        self.assertTrue(summary["export_matches_incumbent"])
+        self.assertEqual(len(summary["steps"]), 3)
+        self.assertEqual(summary["steps"][0]["status"], "kept_incumbent")
+        self.assertTrue(summary["steps"][0]["used_designer"])
+        self.assertEqual(summary["steps"][1]["status"], "promoted")
+        self.assertEqual(summary["steps"][2]["status"], "stopped")
+        self.assertEqual(summary["steps"][2]["reason"], "budget_exhausted")

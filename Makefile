@@ -1,6 +1,6 @@
 UV ?= uv
 
-.PHONY: setup test check verify demo test-runner
+.PHONY: setup test check verify demo icpc-demo build-cpp-runner test-runner
 
 setup:
 	$(UV) sync --locked
@@ -18,8 +18,16 @@ verify: check test
 demo:
 	$(UV) run --locked challenge-lab demo
 
+icpc-demo:
+	$(UV) run --locked python -m challenge_lab.icpc_live --demo
+
+CPP_RUNNER_IMAGE ?= challenge-lab-cpp-runner:v1
 RUNNER_IMAGE ?= challenge-lab-runner:test
 RUNNER_PLATFORM ?= linux/amd64
+
+build-cpp-runner:
+	docker build --platform "$(RUNNER_PLATFORM)" --tag "$(CPP_RUNNER_IMAGE)" - < deploy/cpp-runner.Dockerfile
+	docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}}' "$(CPP_RUNNER_IMAGE)"
 
 test-runner:
 	docker build --platform "$(RUNNER_PLATFORM)" --tag "$(RUNNER_IMAGE)" - < deploy/runner.Dockerfile
