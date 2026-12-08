@@ -34,7 +34,7 @@ from .antigravity import (
 )
 from .clock import SystemClock
 from .contracts import CampaignMode, JobPacket, Role
-from .control import Action
+from .control import Action, utc_text
 from .cpp_runner import CppRunner, DockerCppRunner, LocalCppRunner, RoutingEvaluator
 from .evaluation import CaseStatus, Decision, PairedEvaluation
 from .fake_provider import FAKE_AGY_VERSION
@@ -131,6 +131,7 @@ def _set_live_stage(
 ) -> None:
     live_id = _live_job_id(campaign_id)
     now = store.now()
+    lease_expiry = utc_text(store.clock.now() + timedelta(seconds=timeout_seconds + 60))
     campaign = store.campaign(campaign_id)
     input_data = {"hypothesis": event.purpose[:512], "stage": event.stage}
     with store.write():
@@ -138,8 +139,9 @@ def _set_live_stage(
         store.db.execute("DELETE FROM jobs WHERE id = ?", (live_id,))
         store.db.execute(
             "INSERT INTO jobs(id, campaign_id, role, parent_job_id, parent_hash, input_hash, "
-            "priority, kind, family_id, input, state, reason, attempt_limit, attempt_number, "
-            "created_at) VALUES (?, ?, ?, NULL, ?, ?, 50, ?, ?, ?, 'running', ?, 1, 1, ?)",
+            "priority, kind, family_id, input, state, reason, lease_expiry, attempt_limit, "
+            "attempt_number, created_at) "
+            "VALUES (?, ?, ?, NULL, ?, ?, 50, ?, ?, ?, 'running', ?, ?, 1, 1, ?)",
             (
                 live_id,
                 campaign_id,
@@ -150,6 +152,7 @@ def _set_live_stage(
                 event.family_id,
                 json_text(input_data),
                 event.stage,
+                lease_expiry,
                 now,
             ),
         )

@@ -142,11 +142,13 @@ class IcpcRoutingTests(unittest.TestCase):
                     ),
                     timeout_seconds=450,
                 )
+                scheduler.tick()
                 snap = snapshot(store, scheduler, "icpc:live-test")
                 self.assertIsNotNone(snap["current_job"])
                 self.assertEqual(snap["current_job"]["role"], "researcher")
                 self.assertEqual(snap["current_job"]["model_id"], "gemini-4-carbon-high")
                 self.assertEqual(snap["current_job"]["state"], "running")
+                self.assertNotEqual(snap["blocking_reason"], "reconciliation_required")
                 self.assertIn("[2/4] Designer", snap["current_job"]["purpose"])
                 self.assertEqual(snap["usage"]["calls"], 0)
                 self.assertEqual(snap["usage"]["trials"], 0)
