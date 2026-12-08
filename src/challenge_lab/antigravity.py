@@ -196,7 +196,7 @@ class AntigravityWorker:
         require_text(version, "version", 256)
         if self._local_text(("--version",)).strip() != version:
             raise PreflightError("installed Antigravity version does not match the pinned version")
-        help_text = self._local_text(("--help",))
+        help_text = self._local_text(("--help",), include_stderr=True)
         options = set(re.findall(r"(?<![\w-])--[a-z][a-z0-9-]*\b", help_text))
         missing = _REQUIRED_FLAGS - options
         if missing:
@@ -261,12 +261,16 @@ class AntigravityWorker:
     def ready(self) -> bool:
         return self._models is not None
 
-    def _local_text(self, args: tuple[str, ...]) -> str:
-        result = self._execute(args, min(self._timeout_seconds, 10))
+    def _local_text(self, args: tuple[str, ...], *, include_stderr: bool = False) -> str:
+        result = self._execute(args, min(self._timeout_seconds, 30))
         if result.failure or result.returncode != 0:
             raise PreflightError(f"Antigravity {args[0]} check failed")
         try:
-            return result.stdout.decode("utf-8", errors="strict")
+            text = result.stdout.decode("utf-8", errors="strict")
+            if include_stderr and result.stderr:
+                stderr_text = result.stderr.decode("utf-8", errors="strict")
+                text = f"{text}\n{stderr_text}" if text else stderr_text
+            return text
         except UnicodeDecodeError as error:
             raise PreflightError(f"Antigravity {args[0]} returned invalid text") from error
 
@@ -640,12 +644,22 @@ def _interpret(
         if _has_denied_tool_call(envelope.get("tool_calls")):
             return _blocked(job, Status.TOOL_DENIED, binding, **details)
         status_field = envelope.get("status")
+        if isinstance(status_field, str) and status_field.upper() in {"CANCELLED", "CANCELED"}:
+            return _blocked(job, Status.TOOL_DENIED, binding, **details)
         if process.returncode != 0 or status_field != "SUCCESS" or error is not None:
             raise ValueError("unsuccessful provider envelope")
-        if "model" not in envelope:
+        if "model" in envelope:
+            if not isinstance(envelope["model"], str):
+                raise ValueError("invalid model in provider envelope")
+            if envelope["model"] != binding.model:
+                return _blocked(job, Status.ENTITLEMENT, binding, **details)
+        elif not (
+            isinstance(envelope.get("num_turns"), int)
+            and not isinstance(envelope.get("num_turns"), bool)
+            and isinstance(envelope.get("duration_seconds"), (int, float))
+            and not isinstance(envelope.get("duration_seconds"), bool)
+        ):
             raise ValueError("missing model in provider envelope")
-        if envelope["model"] != binding.model:
-            return _blocked(job, Status.ENTITLEMENT, binding, **details)
         response = envelope["response"] if "response" in envelope else envelope.get("result")
         result = _build_job_result(response, job)
         conversation_id = envelope.get("conversation_id", envelope.get("session_id"))
@@ -653,7 +667,19 @@ def _interpret(
             require_identifier(conversation_id, "conversation_id")
         usage_raw = envelope.get("usage", {})
         tokens = (
-            check_fields(usage_raw, set(), {"input_tokens", "output_tokens"})
+            check_fields(
+                usage_raw,
+                set(),
+                {
+                    "input_tokens",
+                    "output_tokens",
+                    "thinking_tokens",
+                    "cache_read_tokens",
+                    "cache_write_tokens",
+                    "cache_creation_tokens",
+                    "total_tokens",
+                },
+            )
             if isinstance(usage_raw, dict)
             else {}
         )

@@ -559,3 +559,124 @@ class BudgetStorageTests(unittest.TestCase):
         ):
             with self.subTest(bad=bad):
                 self.assertEqual(dict(parse_usage(bad, NOW).quotas), {})
+
+    def test_parse_usage_supports_agy_v1_5_26_command_groups_and_quota_group_policy(self) -> None:
+        payload = json.dumps(
+            {
+                "conversation_id": "",
+                "status": "SUCCESS",
+                "response": "Gemini Models\tFive Hour Limit Remaining\t78%\t2050-01-01T04:00:00Z\n",
+                "duration_seconds": 0,
+                "num_turns": 0,
+                "usage": {
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "thinking_tokens": 0,
+                    "cache_read_tokens": 0,
+                    "total_tokens": 0,
+                },
+                "command": {
+                    "name": "usage",
+                    "data": {
+                        "groups": [
+                            {
+                                "name": "Gemini Models",
+                                "buckets": [
+                                    {
+                                        "id": "gemini-weekly",
+                                        "window": "weekly",
+                                        "remaining_fraction": 0.83,
+                                        "reset_time": "2050-01-07T00:00:00Z",
+                                    },
+                                    {
+                                        "id": "gemini-5h",
+                                        "window": "5h",
+                                        "remaining_fraction": 0.77,
+                                        "reset_time": "2050-01-01T04:00:00Z",
+                                    },
+                                ],
+                            },
+                            {
+                                "name": "Claude and GPT models",
+                                "buckets": [
+                                    {
+                                        "id": "3p-5h",
+                                        "window": "5h",
+                                        "remaining_fraction": 1,
+                                        "reset_time": "1970-01-01T00:00:00Z",
+                                    }
+                                ],
+                            },
+                        ]
+                    },
+                },
+            }
+        )
+        snap = parse_usage(payload, NOW)
+        self.assertIn("gemini", snap.quotas)
+        self.assertIn("3p", snap.quotas)
+        self.assertEqual(snap.quotas["gemini"].remaining, 770)
+        self.assertEqual(snap.quotas["gemini"].resets_at, NOW + timedelta(hours=4))
+        self.assertEqual(snap.quotas["3p"].remaining, 1000)
+
+        budget = ProviderBudget(
+            {
+                "shared": PoolPolicy(40, 2, quota_group="gemini"),
+                "implementer": PoolPolicy(40, 2, quota_group="3p"),
+            },
+            MemoryBudgetStore(),
+        )
+        budget.observe(snap)
+        budget.reserve(PendingCall("call:1", "shared", "gemini-4-neon-high", NOW))
+        budget.settle("call:1")
+        budget.reserve(PendingCall("call:2", "implementer", "claude-sonnet-5-5-high", NOW))
+        budget.settle("call:2")
+        self.assertEqual(budget.state.pools["shared"].used, 1)
+        self.assertEqual(budget.state.pools["implementer"].used, 1)
+
+    def test_interpret_accepts_agy_v1_5_26_envelope_and_stderr_help(self) -> None:
+        from challenge_lab.antigravity import _interpret, _ProcessResult
+
+        job = JobPacket(
+            job_id="agy:1",
+            campaign_id="icpc",
+            role=Role.ORCHESTRATOR,
+            parent_hash="a" * 64,
+            spec_hash="b" * 64,
+            task="Reply with READY.",
+            deadline=NOW + timedelta(seconds=60),
+        )
+        binding = ModelBinding("gemini-4-hydrogen-low", "shared")
+        stdout = json.dumps(
+            {
+                "conversation_id": "8b5860dd-8097-4d5e-bc2e-2ff2ef0da42e",
+                "status": "SUCCESS",
+                "response": "READY\n",
+                "duration_seconds": 1.4,
+                "num_turns": 1,
+                "usage": {
+                    "input_tokens": 9850,
+                    "output_tokens": 27,
+                    "thinking_tokens": 25,
+                    "cache_read_tokens": 0,
+                    "total_tokens": 9877,
+                },
+            }
+        ).encode("utf-8")
+        attempt = _interpret(job, binding, _ProcessResult(stdout, b"", 1.4, 0), NOW)
+        self.assertIs(attempt.status, Status.SUCCESS)
+        self.assertEqual(attempt.result.summary, "READY")
+        self.assertEqual((attempt.input_tokens, attempt.output_tokens), (9850, 27))
+
+        cancelled = json.dumps(
+            {
+                "conversation_id": "94710937-4738-48af-bd5e-f479aadd2fba",
+                "status": "CANCELLED",
+                "response": "",
+                "duration_seconds": 55.0,
+                "num_turns": 2,
+            }
+        ).encode("utf-8")
+        cancel_attempt = _interpret(job, binding, _ProcessResult(cancelled, b"", 55.0, 0), NOW)
+        self.assertIs(cancel_attempt.status, Status.TOOL_DENIED)
+        self.assertFalse(cancel_attempt.reconciliation_required)

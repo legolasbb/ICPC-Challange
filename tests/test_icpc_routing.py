@@ -104,3 +104,53 @@ class IcpcRoutingTests(unittest.TestCase):
         self.assertEqual(summary["steps"][1]["status"], "promoted")
         self.assertEqual(summary["steps"][2]["status"], "stopped")
         self.assertEqual(summary["steps"][2]["reason"], "budget_exhausted")
+
+    def test_live_stage_progress_exposes_current_job_without_counting_usage(self) -> None:
+        from datetime import timedelta
+
+        from challenge_lab.clock import SystemClock
+        from challenge_lab.icpc_live import _clear_live_stage, _ProgressEvent, _set_live_stage
+        from challenge_lab.read_model import snapshot
+        from challenge_lab.scheduler import Scheduler
+        from challenge_lab.store import Store
+
+        with tempfile.TemporaryDirectory() as tmp:
+            clock = SystemClock()
+            with Store(Path(tmp) / "state", clock=clock) as store:
+                store.create_campaign(
+                    "icpc:live-test",
+                    spec_hash="a" * 64,
+                    evaluation_hash="b" * 64,
+                    deadline=clock.now() + timedelta(hours=1),
+                    families=("cpp",),
+                    synthetic=False,
+                )
+                scheduler = Scheduler(store)
+                _set_live_stage(
+                    store,
+                    "icpc:live-test",
+                    _ProgressEvent(
+                        event_type="stage_start",
+                        stage="designer",
+                        role="researcher",
+                        kind="provider",
+                        family_id="cpp",
+                        incumbent_hash="c" * 64,
+                        workspace="cand-test",
+                        model_id="gemini-4-carbon-high",
+                        purpose="[2/4] Designer (Carbon): designing C++ optimization algorithm",
+                    ),
+                    timeout_seconds=450,
+                )
+                snap = snapshot(store, scheduler, "icpc:live-test")
+                self.assertIsNotNone(snap["current_job"])
+                self.assertEqual(snap["current_job"]["role"], "researcher")
+                self.assertEqual(snap["current_job"]["model_id"], "gemini-4-carbon-high")
+                self.assertEqual(snap["current_job"]["state"], "running")
+                self.assertIn("[2/4] Designer", snap["current_job"]["purpose"])
+                self.assertEqual(snap["usage"]["calls"], 0)
+                self.assertEqual(snap["usage"]["trials"], 0)
+
+                _clear_live_stage(store, "icpc:live-test")
+                snap_after = snapshot(store, scheduler, "icpc:live-test")
+                self.assertIsNone(snap_after["current_job"])

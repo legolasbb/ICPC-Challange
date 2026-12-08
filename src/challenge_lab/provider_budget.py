@@ -4,7 +4,7 @@ import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from threading import RLock
 from types import MappingProxyType
@@ -18,10 +18,13 @@ from .clock import require_utc
 class PoolPolicy:
     max_calls: int
     reserve_calls: int = 0
+    quota_group: str | None = None
 
     def __post_init__(self) -> None:
         require_integer(self.max_calls, "max_calls", 1, 100000)
         require_integer(self.reserve_calls, "reserve_calls", 0, self.max_calls)
+        if self.quota_group is not None:
+            require_identifier(self.quota_group, "quota_group")
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +79,88 @@ def _parse_json_pool(entry: object) -> PoolQuota | None:
         return None
 
 
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def _parse_agy_usage_groups(
+    data: dict[str, object], observed_at: datetime, output: str
+) -> UsageSnapshot:
+    if data.get("status") != "SUCCESS":
+        return UsageSnapshot(observed_at, {}, output)
+    command = data.get("command")
+    if not isinstance(command, dict) or command.get("name") != "usage":
+        return UsageSnapshot(observed_at, {}, output)
+    cmd_data = command.get("data")
+    groups = cmd_data.get("groups") if isinstance(cmd_data, dict) else None
+    if not isinstance(groups, list) or not groups:
+        return UsageSnapshot(observed_at, {}, output)
+
+    quotas: dict[str, PoolQuota] = {}
+    for group in groups:
+        if not isinstance(group, dict):
+            return UsageSnapshot(observed_at, {}, output)
+        buckets = group.get("buckets")
+        if not isinstance(buckets, list) or not buckets:
+            return UsageSnapshot(observed_at, {}, output)
+        fractions: list[float] = []
+        future_resets: list[datetime] = []
+        all_epoch = True
+        prefixes: set[str] = set()
+        for bucket in buckets:
+            if not isinstance(bucket, dict):
+                return UsageSnapshot(observed_at, {}, output)
+            bucket_id = bucket.get("id")
+            frac = bucket.get("remaining_fraction")
+            reset_raw = bucket.get("reset_time")
+            if (
+                not isinstance(bucket_id, str)
+                or isinstance(frac, bool)
+                or not isinstance(frac, (int, float))
+                or not (0.0 <= float(frac) <= 1.0)
+                or not isinstance(reset_raw, str)
+                or _UTC_RESET.fullmatch(reset_raw) is None
+            ):
+                return UsageSnapshot(observed_at, {}, output)
+            try:
+                require_identifier(bucket_id, "pool")
+                reset_dt = datetime.fromisoformat(reset_raw)
+            except (ContractError, ValueError):
+                return UsageSnapshot(observed_at, {}, output)
+            if bucket_id in quotas:
+                return UsageSnapshot(observed_at, {}, output)
+            frac_f = float(frac)
+            fractions.append(frac_f)
+            if "-" in bucket_id:
+                prefixes.add(bucket_id.split("-", 1)[0])
+            if reset_dt != _EPOCH_UTC:
+                all_epoch = False
+            if reset_dt > observed_at:
+                future_resets.append(reset_dt)
+                rem = 0 if frac_f <= 0.0 else max(1, min(100000, int(frac_f * 1000)))
+                quotas[bucket_id] = PoolQuota(rem, reset_dt)
+            elif reset_dt == _EPOCH_UTC and frac_f >= 1.0:
+                quotas[bucket_id] = PoolQuota(1000, observed_at + timedelta(hours=5))
+
+        min_frac = min(fractions)
+        if future_resets:
+            group_reset = min(future_resets)
+        elif all_epoch and min_frac >= 1.0:
+            group_reset = observed_at + timedelta(hours=5)
+        else:
+            continue
+        group_rem = 0 if min_frac <= 0.0 else max(1, min(100000, int(min_frac * 1000)))
+        if len(prefixes) == 1:
+            group_key = next(iter(prefixes))
+            try:
+                require_identifier(group_key, "pool")
+            except ContractError:
+                return UsageSnapshot(observed_at, {}, output)
+            if group_key in quotas:
+                return UsageSnapshot(observed_at, {}, output)
+            quotas[group_key] = PoolQuota(group_rem, group_reset)
+    return UsageSnapshot(observed_at, quotas, output)
+
+
 def _parse_usage_json(output: str, observed_at: datetime) -> UsageSnapshot:
     try:
         data = load_json(output)
@@ -83,6 +168,8 @@ def _parse_usage_json(output: str, observed_at: datetime) -> UsageSnapshot:
         return UsageSnapshot(observed_at, {}, output)
     if not isinstance(data, dict):
         return UsageSnapshot(observed_at, {}, output)
+    if "command" in data:
+        return _parse_agy_usage_groups(data, observed_at, output)
     raw_pools = data.get("pools", data.get("quotas"))
     if raw_pools is None:
         return UsageSnapshot(observed_at, {}, output)
@@ -234,8 +321,13 @@ class ProviderBudget:
             if state.usage is not None and snapshot.observed_at <= state.usage.observed_at:
                 return
             pools = {
-                name: _apply_quota(state.pools.get(name, PoolState()), snapshot, name)
-                for name in self._policies
+                name: _apply_quota(
+                    state.pools.get(name, PoolState()),
+                    snapshot,
+                    name,
+                    quota_group=policy.quota_group,
+                )
+                for name, policy in self._policies.items()
             }
             self._save(replace(state, usage=snapshot, pools=pools))
 
@@ -338,8 +430,16 @@ class ProviderBudget:
             )
 
 
-def _apply_quota(pool: PoolState, snapshot: UsageSnapshot, name: str) -> PoolState:
+def _apply_quota(
+    pool: PoolState,
+    snapshot: UsageSnapshot,
+    name: str,
+    *,
+    quota_group: str | None = None,
+) -> PoolState:
     quota = snapshot.quotas.get(name)
+    if quota is None and quota_group is not None:
+        quota = snapshot.quotas.get(quota_group)
     if quota is None:
         return replace(pool, quota_known=False)
     if pool.cooldown_until is not None and snapshot.observed_at >= pool.cooldown_until:

@@ -2,6 +2,7 @@ You are **Implementer** editing `solution.cpp` (standard C++17/20) inside an iso
 
 Hard constraints:
 - Edit ONLY `solution.cpp` (single self-contained C++ file, standard library headers only, compiles cleanly with `g++ -O2 -std=c++20`).
+- Do NOT run any shell/terminal commands (`run_command`) — use only `read_file`, `edit_file`, and `write_file` on `solution.cpp`. The controller automatically compiles and benchmarks `solution.cpp` in Docker right after your turn.
 - Respect 5.0s time limit (use `std::chrono::steady_clock` and stop search safely by ~4.2s) and 256 MiB memory limit.
 - Use fast buffered I/O (`ios::sync_with_stdio(false); cin.tie(nullptr);`).
 - Print ONLY the N space-separated agent indices (1..N) to stdout—never print debug logs or scores to stdout.

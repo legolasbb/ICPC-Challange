@@ -476,10 +476,16 @@ APP_JS = """(() => {
     clear(work);
     if (s.current_job) {
       const j = s.current_job;
-      work.appendChild(makeEl("div", j.role + " (" + j.kind + ") · " + j.state + (j.model_id ? " · " + j.model_id : "")));
+      let elapsedText = "";
+      if (j.started_at) {
+        const secs = Math.max(0, Math.floor((Date.now() - Date.parse(j.started_at)) / 1000));
+        if (!Number.isNaN(secs)) elapsedText = " · " + secs + "s";
+      }
+      work.appendChild(makeEl("div", j.role + " (" + j.kind + ") · " + j.state + (j.model_id ? " · " + j.model_id : "") + elapsedText));
       if (j.purpose) work.appendChild(makeEl("div", j.purpose, "small"));
-      show($("btn-cancel"), true);
-      $("btn-cancel").onclick = () => submitAction("cancel", { job_id: j.id });
+      const isLiveProgress = typeof j.id === "string" && j.id.startsWith("icpc:live:");
+      show($("btn-cancel"), !isLiveProgress);
+      if (!isLiveProgress) $("btn-cancel").onclick = () => submitAction("cancel", { job_id: j.id });
     } else {
       work.appendChild(makeEl("div", s.recovery_action || "No active job running."));
       show($("btn-cancel"), false);
