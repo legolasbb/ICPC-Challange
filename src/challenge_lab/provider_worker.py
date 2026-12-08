@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from datetime import timedelta
 from pathlib import Path
 
-from .antigravity import AntigravityWorker, ModelBinding, PreflightError, Status
+from .antigravity import AgentMode, AntigravityWorker, ModelBinding, PreflightError, Status
 from .clock import SystemClock
 from .contracts import JobPacket, ResultStatus, Role
 
@@ -50,17 +50,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         job = JobPacket(
             job_id="toy:worker-smoke",
             campaign_id="toy:worker-smoke",
-            role=Role.IMPLEMENTER,
+            role=Role.ORCHESTRATOR,
             parent_hash="0" * 64,
             spec_hash="0" * 64,
-            task="Set status to ready and summary to READY. Omit optional fields.",
+            task="Reply with READY without modifying any files.",
             deadline=clock.now() + timedelta(seconds=120),
         )
-        attempt = worker._infer(job, binding)
+        attempt = worker._infer(job, binding, agent_mode=AgentMode.PLAN)
         ready = (
             attempt.status is Status.SUCCESS
             and attempt.result.status is ResultStatus.READY
-            and attempt.result.summary == "READY"
+            and "READY" in attempt.result.summary
         )
         print(
             json.dumps(

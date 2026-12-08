@@ -1,4 +1,4 @@
-"""Account-bound Antigravity CLI adapter with an explicit worker preflight."""
+"""Account-bound Antigravity CLI (v1.5.25) adapter with ToS-compliant subagent delegation."""
 
 import json
 import math
@@ -17,7 +17,6 @@ from threading import Lock
 from time import monotonic
 
 from ._wire import (
-    ContractError,
     check_fields,
     load_json,
     require_identifier,
@@ -43,7 +42,9 @@ _REQUIRED_FLAGS = {
     "--mode",
     "--sandbox",
     "--print-timeout",
-    "--json-schema",
+    "--settings",
+    "--effort",
+    "--disable-slash-commands",
 }
 _SESSION_ENV = (
     "HOME",
@@ -55,6 +56,11 @@ _SESSION_ENV = (
     "XDG_STATE_HOME",
 )
 _PROVIDER_MODES = {CampaignMode.MANUAL, CampaignMode.SUPERVISED, CampaignMode.AUTONOMOUS}
+
+
+class AgentMode(StrEnum):
+    ACCEPT_EDITS = "accept-edits"
+    PLAN = "plan"
 
 
 class Status(StrEnum):
@@ -150,8 +156,14 @@ def redact(output: str) -> str:
     return re.sub(r"\b[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}\b", "[redacted]", output)
 
 
+def _default_agent_mode(role: Role) -> AgentMode:
+    if role in {Role.IMPLEMENTER, Role.SENIOR}:
+        return AgentMode.ACCEPT_EDITS
+    return AgentMode.PLAN
+
+
 class AntigravityWorker:
-    """Bounded subprocess worker. The caller supplies its reviewed executable and workspace."""
+    """Bounded subprocess worker delegating coding/planning tasks to unmodified `agy`."""
 
     def __init__(
         self,
@@ -219,16 +231,23 @@ class AntigravityWorker:
             raise PreflightError("worker settings must explicitly disable extra credits")
 
     def discover_models(self) -> frozenset[str]:
-        """Accept only exact model IDs reported by the pinned executable."""
+        """Extract exact CLI model IDs from `agy models`, tolerating headers/markers/notes."""
         output = self._local_text(("models",))
         models = set()
-        for row in output.splitlines():
-            row = row.strip()
-            if not row or row == "Available models:":
+        for raw_row in output.splitlines():
+            row = raw_row.strip()
+            if not row or row.endswith(":") or set(row) <= {"-", "=", "─", " "}:
                 continue
-            if _MODEL_ID.fullmatch(row) is None:
-                raise PreflightError("installed model catalogue format is unsupported")
-            models.add(row)
+            cleaned = re.sub(r"^(?:[*•>+-]|\[[^\]]*\])\s*", "", row).strip()
+            if not cleaned:
+                continue
+            token = cleaned.split()[0].strip(",()")
+            if _MODEL_ID.fullmatch(token) is None:
+                continue
+            # Require at least one letter so bare numbers or separator tokens are skipped.
+            if not any("a" <= ch <= "z" for ch in token):
+                continue
+            models.add(token)
         if not models:
             raise PreflightError("installed executable reported no supported model IDs")
         return frozenset(models)
@@ -253,14 +272,21 @@ class AntigravityWorker:
         if self._settings is None:
             raise PreflightError("verify the worker before observing quota")
         self._verify_settings(self._settings)
-        result = self._execute(("--print", "/usage"), self._timeout_seconds)
+        result = self._execute(("usage", "--json"), self._timeout_seconds)
         observed_at = self._clock.now()
         output = redact(result.stdout.decode("utf-8", errors="replace"))
         if result.failure is not None or result.returncode != 0:
             return UsageSnapshot(observed_at, {}, output)
         return parse_usage(output, observed_at)
 
-    def _infer(self, job: JobPacket, binding: ModelBinding) -> Attempt:
+    def _infer(
+        self,
+        job: JobPacket,
+        binding: ModelBinding,
+        *,
+        workspace: Path | None = None,
+        agent_mode: AgentMode | None = None,
+    ) -> Attempt:
         if self._settings is None:
             return _blocked(job, Status.PREFLIGHT_REQUIRED, binding)
         try:
@@ -269,43 +295,48 @@ class AntigravityWorker:
             return _blocked(job, Status.PREFLIGHT_REQUIRED, binding)
         if not self.supports(binding.model):
             return _blocked(job, Status.MODEL_UNAVAILABLE, binding)
-        try:
-            packet = job.to_json().decode("utf-8")
-        except ContractError:
+        cwd = self._workspace if workspace is None else workspace
+        if not cwd.is_absolute() or cwd.is_symlink() or not cwd.is_dir():
             return _blocked(job, Status.INVALID_JOB, binding)
-        prompt = (
-            "Return a single JSON object matching the supplied result schema and job packet. "
-            "Return data only. Do not use tools, access files, or run commands.\n" + packet
-        )
+        mode = _default_agent_mode(job.role) if agent_mode is None else agent_mode
+        if not isinstance(mode, AgentMode):
+            return _blocked(job, Status.INVALID_JOB, binding)
+
         remaining = (job.deadline - self._clock.now()).total_seconds()
         if remaining <= 0:
             return _blocked(job, Status.DEADLINE, binding)
         timeout = min(self._timeout_seconds, remaining)
-        result = self._execute(
-            (
-                "--print",
-                prompt,
-                "--model",
-                binding.model,
-                "--output-format",
-                "json",
-                "--mode=default",
-                "--sandbox",
-                "--print-timeout",
-                f"{max(1, math.ceil(timeout))}s",
-                "--json-schema",
-                _RESULT_SCHEMA,
-            ),
-            timeout,
-        )
+
+        cli_args: list[str] = [
+            "--print",
+            job.task,
+            "--model",
+            binding.model,
+            "--output-format",
+            "json",
+            "--mode",
+            mode.value,
+            "--sandbox",
+            "--settings",
+            str(self._settings),
+            "--print-timeout",
+            f"{max(1, math.ceil(timeout))}s",
+            "--disable-slash-commands",
+        ]
+        if binding.effort is not None:
+            cli_args.extend(["--effort", binding.effort])
+
+        result = self._execute(tuple(cli_args), timeout, cwd=cwd)
         return _interpret(job, binding, result, self._clock.now())
 
-    def _execute(self, args: tuple[str, ...], timeout: float) -> _ProcessResult:
+    def _execute(
+        self, args: tuple[str, ...], timeout: float, *, cwd: Path | None = None
+    ) -> _ProcessResult:
         start = monotonic()
         try:
             process = subprocess.Popen(
                 (*self._command, *args),
-                cwd=self._workspace,
+                cwd=self._workspace if cwd is None else cwd,
                 env=self._environment,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
@@ -393,11 +424,30 @@ class AntigravityProvider:
     def run(self, job: JobPacket) -> JobResult:
         return self.run_attempt(job).result
 
-    def run_attempt(self, job: JobPacket, *, reserve_approved: bool = False) -> Attempt:
+    def run_attempt(
+        self,
+        job: JobPacket,
+        *,
+        reserve_approved: bool = False,
+        workspace: Path | None = None,
+        agent_mode: AgentMode | None = None,
+    ) -> Attempt:
         with self._dispatch:
-            return self._run_attempt(job, reserve_approved=reserve_approved)
+            return self._run_attempt(
+                job,
+                reserve_approved=reserve_approved,
+                workspace=workspace,
+                agent_mode=agent_mode,
+            )
 
-    def _run_attempt(self, job: JobPacket, *, reserve_approved: bool) -> Attempt:
+    def _run_attempt(
+        self,
+        job: JobPacket,
+        *,
+        reserve_approved: bool,
+        workspace: Path | None,
+        agent_mode: AgentMode | None,
+    ) -> Attempt:
         if self._mode() not in _PROVIDER_MODES:
             return _blocked(job, Status.MODE_BLOCKED)
         now = self._clock.now()
@@ -419,7 +469,7 @@ class AntigravityProvider:
         if self._mode() not in _PROVIDER_MODES:
             attempt = _blocked(job, Status.MODE_BLOCKED, binding)
         else:
-            attempt = self._worker._infer(job, binding)
+            attempt = self._worker._infer(job, binding, workspace=workspace, agent_mode=agent_mode)
         self._record_attempt(attempt)
         if attempt.exit_code is None and not attempt.reconciliation_required:
             self._budget.abort(job.job_id)
@@ -471,6 +521,35 @@ _DIAGNOSTIC_CODES = re.compile(
 _AMBIGUOUS = {Status.CRASH, Status.MALFORMED, Status.TIMEOUT, Status.OUTPUT_LIMIT}
 
 
+def _has_denied_tool_call(tool_calls: object) -> bool:
+    if tool_calls is None:
+        return False
+    if not isinstance(tool_calls, list):
+        raise ValueError("invalid tool call evidence")
+    for call in tool_calls:
+        if not isinstance(call, dict):
+            raise ValueError("invalid tool call record")
+        if str(call.get("status", "")).upper() in {"DENIED", "TOOL_DENIED", "PERMISSION_DENIED"}:
+            return True
+    return False
+
+
+def _build_job_result(response: object, job: JobPacket) -> JobResult:
+    if isinstance(response, dict):
+        return JobResult.from_json(json.dumps(response), job)
+    if not isinstance(response, str) or not response.strip():
+        raise ValueError("empty provider response")
+    stripped = response.strip()
+    if stripped.startswith("{"):
+        return JobResult.from_json(stripped, job)
+    return JobResult(
+        job_id=job.job_id,
+        parent_hash=job.parent_hash,
+        status=ResultStatus.READY,
+        summary=redact(stripped)[:4096],
+    )
+
+
 def _interpret(
     job: JobPacket,
     binding: ModelBinding,
@@ -495,17 +574,15 @@ def _interpret(
         return _blocked(job, Status.TOOL_DENIED, binding, **details)
 
     try:
-        envelope = check_fields(
-            load_json(process.stdout),
-            {"status"},
-            {"response", "model", "conversation_id", "usage", "error", "tool_calls"},
-        )
+        envelope = load_json(process.stdout)
+        if not isinstance(envelope, dict):
+            raise ValueError("provider envelope must be a JSON object")
         error = envelope.get("error")
         if error is not None:
             error = check_fields(error, {"code"}, {"message", "resets_at"})
             if isinstance(error["code"], str) and error["code"] in _ERROR_CODES:
                 status = _ERROR_CODES[error["code"]]
-                if status is Status.TOOL_DENIED or envelope["status"] != "SUCCESS":
+                if status is Status.TOOL_DENIED or envelope.get("status") != "SUCCESS":
                     return _blocked(
                         job,
                         status,
@@ -513,22 +590,26 @@ def _interpret(
                         resets_at=_read_reset(error.get("resets_at"), observed_at),
                         **details,
                     )
-        if isinstance(envelope.get("tool_calls"), list) and envelope["tool_calls"]:
+        if _has_denied_tool_call(envelope.get("tool_calls")):
             return _blocked(job, Status.TOOL_DENIED, binding, **details)
-        if envelope.get("tool_calls") != []:
-            raise ValueError("invalid tool call evidence")
-        if process.returncode != 0 or envelope["status"] != "SUCCESS" or error is not None:
+        status_field = envelope.get("status")
+        if process.returncode != 0 or status_field != "SUCCESS" or error is not None:
             raise ValueError("unsuccessful provider envelope")
+        if "model" not in envelope:
+            raise ValueError("missing model in provider envelope")
         if envelope["model"] != binding.model:
             return _blocked(job, Status.ENTITLEMENT, binding, **details)
-        response = envelope["response"]
-        result = JobResult.from_json(
-            response if isinstance(response, str) else json.dumps(response), job
-        )
-        conversation_id = envelope.get("conversation_id")
+        response = envelope["response"] if "response" in envelope else envelope.get("result")
+        result = _build_job_result(response, job)
+        conversation_id = envelope.get("conversation_id", envelope.get("session_id"))
         if conversation_id is not None:
             require_identifier(conversation_id, "conversation_id")
-        tokens = check_fields(envelope.get("usage", {}), set(), {"input_tokens", "output_tokens"})
+        usage_raw = envelope.get("usage", {})
+        tokens = (
+            check_fields(usage_raw, set(), {"input_tokens", "output_tokens"})
+            if isinstance(usage_raw, dict)
+            else {}
+        )
         for name, value in tokens.items():
             require_integer(value, name, 0, 2**53 - 1)
         result_hash = sha256(result.to_json()).hexdigest()
@@ -562,43 +643,3 @@ def _read_reset(value: object, observed_at: datetime) -> datetime | None:
     except ValueError:
         return None
     return reset if reset > observed_at else None
-
-
-_PATHS = {"type": "array", "items": {"type": "string"}, "maxItems": 64, "uniqueItems": True}
-_FOLLOW_UP = [
-    {
-        "type": "object",
-        "properties": {
-            "action": {"const": action},
-            label: {"type": "string", "maxLength": 2048},
-            paths: _PATHS,
-            "max_calls": {"type": "integer", "minimum": 1, "maximum": 64},
-            **extra,
-        },
-        "required": ["action", label, paths, "max_calls", *extra],
-        "additionalProperties": False,
-    }
-    for action, label, paths, extra in (
-        ("request_analyst", "question", "trial_ids", {}),
-        ("request_hydrogen", "task", "allowed_paths", {"check": {"type": "string"}}),
-    )
-]
-_RESULT_SCHEMA = json.dumps(
-    {
-        "type": "object",
-        "properties": {
-            "version": {"const": 1},
-            "job_id": {"type": "string"},
-            "parent_hash": {"type": "string"},
-            "status": {"enum": [status.value for status in ResultStatus]},
-            "summary": {"type": "string", "maxLength": 4096},
-            "evidence_hashes": _PATHS,
-            "uncertainties": _PATHS,
-            "artifact_paths": _PATHS,
-            "follow_up": {"oneOf": [*_FOLLOW_UP, {"type": "null"}]},
-        },
-        "required": ["version", "job_id", "parent_hash", "status", "summary"],
-        "additionalProperties": False,
-    },
-    separators=(",", ":"),
-)

@@ -1,4 +1,4 @@
-"""End-to-end offline smoke tests wiring controller, evaluator, fake provider, and workflow."""
+"""End-to-end offline smoke tests wiring controller, evaluator, fake `agy`, and workflow."""
 
 import json
 import subprocess
@@ -20,7 +20,7 @@ class EndToEndSmokeTests(unittest.TestCase):
         self.assertTrue(summary["export_verified"])
         self.assertEqual(summary["export_source_hash"], ToyFixture.CHALLENGER.source.source_hash)
         self.assertEqual(summary["export_score"], summary["promoted_score"])
-        self.assertEqual(summary["inference_calls"], 5)
+        self.assertEqual(summary["inference_calls"], 2)
 
         self.assertEqual(len(summary["steps"]), 3)
         self.assertEqual(summary["steps"][0]["status"], "kept_incumbent")

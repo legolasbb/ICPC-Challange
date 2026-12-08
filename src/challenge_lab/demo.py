@@ -1,4 +1,4 @@
-"""Offline end-to-end demo wiring controller, evaluator, fake provider, and workflow."""
+"""Offline end-to-end demo wiring controller, evaluator, fake `agy`, and Option-1 workflow."""
 
 import argparse
 import asyncio
@@ -36,83 +36,23 @@ def _regressed_fixture(_instance: ToyInstance) -> Execution:
 def _demo_script(challenger_text: str) -> dict[str, Any]:
     return {
         "version": FAKE_AGY_VERSION,
-        "usage_lines": [
-            "Account: user@example.invalid",
-            "shared: 10 calls remaining; resets at 2050-01-01T04:00:00Z",
-            "hydrogen: 10 calls remaining; resets at 2050-01-01T04:00:00Z",
-        ],
+        "usage": {
+            "account": "user@example.invalid",
+            "pools": {
+                "shared": {"remaining": 10, "resets_at": "2050-01-01T04:00:00Z"},
+                "hydrogen": {"remaining": 10, "resets_at": "2050-01-01T04:00:00Z"},
+            },
+        },
         "responses": [
-            # Step 1 (explore): Strategist -> Designer -> Implementer -> regressed candidate
+            # Step 1: `agy` edits solver.py into a regressed candidate -> incumbent preserved
             {
-                "summary": {
-                    "version": 1,
-                    "role": "strategist",
-                    "action": "explore",
-                    "family_id": "search",
-                    "parent_hash": "$PARENT_HASH",
-                    "hypothesis": "Explore empty selection baseline sanity check.",
-                    "design_brief": "Test an extreme conservative selection rule.",
-                    "target_paths": ["solver.py"],
-                    "acknowledged_instructions": "$DIRECTIVE_IDS",
-                }
+                "summary": "Tried empty selection in solver.py to verify regression guard.",
+                "write_files": {"solver.py": REGRESSED_SOURCE.decode("utf-8")},
             },
+            # Step 2: `agy` edits solver.py into optimal top-k challenger -> promoted
             {
-                "summary": {
-                    "version": 1,
-                    "role": "designer",
-                    "parent_hash": "$PARENT_HASH",
-                    "approach_name": "empty_selector",
-                    "mechanism": "Select no indices to verify regression guard.",
-                    "expected_benefit": "Establishes lower bound behavior.",
-                    "failure_mode": "Scores zero and should not replace incumbent.",
-                    "target_paths": ["solver.py"],
-                }
-            },
-            {
-                "summary": {
-                    "version": 1,
-                    "role": "implementer",
-                    "parent_hash": "$PARENT_HASH",
-                    "summary": "Write empty selection solver.",
-                    "edits": [
-                        {
-                            "path": "solver.py",
-                            "operation": "replace",
-                            "content": REGRESSED_SOURCE.decode("utf-8"),
-                        }
-                    ],
-                },
-                "artifact_paths": ["solver.py"],
-            },
-            # Step 2 (refine): Strategist -> Implementer -> optimal top-k challenger
-            {
-                "summary": {
-                    "version": 1,
-                    "role": "strategist",
-                    "action": "refine",
-                    "family_id": "greedy",
-                    "parent_hash": "$PARENT_HASH",
-                    "hypothesis": "Select top count_limit values by descending weight.",
-                    "design_brief": "Sort indices by descending value and take count_limit.",
-                    "target_paths": ["solver.py"],
-                    "acknowledged_instructions": "$DIRECTIVE_IDS",
-                }
-            },
-            {
-                "summary": {
-                    "version": 1,
-                    "role": "implementer",
-                    "parent_hash": "$PARENT_HASH",
-                    "summary": "Implement greedy top-k selection.",
-                    "edits": [
-                        {
-                            "path": "solver.py",
-                            "operation": "replace",
-                            "content": challenger_text,
-                        }
-                    ],
-                },
-                "artifact_paths": ["solver.py"],
+                "summary": "Updated solver.py to sort values descending and pick top count_limit.",
+                "write_files": {"solver.py": challenger_text},
             },
         ],
     }
@@ -189,11 +129,17 @@ def run_e2e_demo() -> dict[str, Any]:
                         spec_hash=digest("challenge-lab demo spec v1"),
                         evaluation_hash=suite.manifest_hash,
                         deadline=clock.now() + timedelta(hours=1),
-                        families=("search", "greedy"),
+                        families=("coding",),
                         synthetic=True,
                     )
                     worker = AntigravityWorker(
-                        (sys.executable, "-m", "challenge_lab.fake_provider"),
+                        (
+                            sys.executable,
+                            "-m",
+                            "challenge_lab.fake_provider",
+                            "--fixture-dir",
+                            str(provider_workspace),
+                        ),
                         provider_workspace,
                         clock,
                         timeout_seconds=15,
@@ -203,9 +149,9 @@ def run_e2e_demo() -> dict[str, Any]:
                         settings=settings_path,
                         tool_policy_verified=True,
                     )
-                    # Budget allows exactly 5 calls: 3 (step 1) + 2 (step 2); step 3 stops cleanly.
+                    # Budget allows exactly 2 coding calls (step 1 + step 2); step 3 stops cleanly.
                     budget = ProviderBudget(
-                        {"shared": PoolPolicy(3, 0), "hydrogen": PoolPolicy(2, 0)},
+                        {"shared": PoolPolicy(2, 0)},
                         SQLiteBudgetStore(store.db, "demo-primary"),
                     )
                     provider = AntigravityProvider(
@@ -214,9 +160,7 @@ def run_e2e_demo() -> dict[str, Any]:
                         clock,
                         lambda: CampaignMode(store.campaign(campaign_id)["mode"]),
                         {
-                            Role.ORCHESTRATOR: ModelBinding("fixture-neon", "shared", "high"),
-                            Role.RESEARCHER: ModelBinding("fixture-carbon", "shared"),
-                            Role.IMPLEMENTER: ModelBinding("fixture-hydrogen", "hydrogen"),
+                            Role.IMPLEMENTER: ModelBinding("fixture-neon", "shared", "high"),
                         },
                         lambda _attempt: None,
                     )
@@ -278,7 +222,7 @@ def run_e2e_demo() -> dict[str, Any]:
                 socket_path,
                 campaign_id,
                 Action.INSTRUCT,
-                {"priority": "directive", "text": "Prefer greedy top-k after sanity check."},
+                {"priority": "directive", "text": "Select top count_limit items by value."},
             )
             _submit_and_wait(
                 socket_path, campaign_id, Action.SET_MODE, {"mode": CampaignMode.AUTONOMOUS}

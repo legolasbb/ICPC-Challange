@@ -1,4 +1,4 @@
-"""Unit tests for the prompt pack, patch security, and fake-provider campaign loop."""
+"""Unit tests for Option-1 workflow, workspace security, and fake `agy` campaign replay."""
 
 import json
 import sys
@@ -9,28 +9,28 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from challenge_lab._wire import ContractError
 from challenge_lab.actions import apply_pending
 from challenge_lab.antigravity import AntigravityProvider, AntigravityWorker, ModelBinding
 from challenge_lab.contracts import CampaignMode, Role
 from challenge_lab.control import Action, Command
 from challenge_lab.evaluation import ToyFixture, default_toy_suite
 from challenge_lab.fake_provider import FAKE_AGY_VERSION
-from challenge_lab.patching import PatchSecurityError, materialize_patch
 from challenge_lab.prompts import (
-    PROMPT_PACK_VERSION,
-    ROLE_SCHEMAS,
-    FileEdit,
-    build_strategist_prompt,
-    parse_designer_proposal,
-    parse_implementer_patch,
-    parse_strategist_decision,
+    DEFAULT_PROBLEM_SUMMARY,
+    PROMPT_VERSION,
+    build_coding_task_prompt,
+    build_plan_task_prompt,
 )
 from challenge_lab.provider_budget import PoolPolicy, ProviderBudget
 from challenge_lab.provider_store import SQLiteBudgetStore
 from challenge_lab.runner import CandidateSource, Execution, RunStatus
 from challenge_lab.store import Store, digest
 from challenge_lab.workflow import CampaignWorkflow, FixtureCandidateEvaluator
+from challenge_lab.workspace import (
+    WorkspaceSecurityError,
+    prepare_candidate_workspace,
+    verify_candidate_workspace,
+)
 
 NOW = datetime(2050, 1, 1, tzinfo=UTC)
 REGRESSED_BYTES = b"import json, sys\nprint(json.dumps([]))\n"
@@ -54,125 +54,40 @@ def _submit_command(
     apply_pending(store)
 
 
-class PromptSchemaTests(unittest.TestCase):
-    def test_role_schemas_are_versioned_and_validate_controller_state(self) -> None:
-        self.assertEqual(PROMPT_PACK_VERSION, 1)
-        self.assertEqual(set(ROLE_SCHEMAS), {"strategist", "designer", "implementer"})
-
+class PromptTests(unittest.TestCase):
+    def test_coding_and_plan_prompts_are_versioned_and_bounded(self) -> None:
+        self.assertEqual(PROMPT_VERSION, 1)
         incumbent = "a" * 64
-        valid_decision = json.dumps(
-            {
-                "version": 1,
-                "role": "strategist",
-                "action": "explore",
-                "family_id": "search",
-                "parent_hash": incumbent,
-                "hypothesis": "Try sorting values descending.",
-                "design_brief": "Design a top-k selector.",
-                "target_paths": ["solver.py"],
-                "acknowledged_instructions": ["dir-1"],
-            }
-        )
-        decision = parse_strategist_decision(
-            valid_decision,
-            incumbent_hash=incumbent,
-            enabled_families={"search", "greedy"},
-            allowed_paths={"solver.py"},
-            active_instruction_ids={"dir-1"},
-            required_directive_ids={"dir-1"},
-        )
-        self.assertEqual(decision.action, "explore")
-        self.assertEqual(decision.acknowledged_instructions, ("dir-1",))
-
-        # Reject stale parent_hash, disabled family, unacknowledged directive, out-of-scope path.
-        with self.assertRaises(ContractError):
-            parse_strategist_decision(
-                valid_decision,
-                incumbent_hash="b" * 64,
-                enabled_families={"search"},
-                allowed_paths={"solver.py"},
-                active_instruction_ids={"dir-1"},
-                required_directive_ids={"dir-1"},
-            )
-        with self.assertRaises(ContractError):
-            parse_strategist_decision(
-                valid_decision,
-                incumbent_hash=incumbent,
-                enabled_families={"greedy"},
-                allowed_paths={"solver.py"},
-                active_instruction_ids={"dir-1"},
-                required_directive_ids={"dir-1"},
-            )
-        with self.assertRaises(ContractError):
-            parse_strategist_decision(
-                valid_decision,
-                incumbent_hash=incumbent,
-                enabled_families={"search"},
-                allowed_paths={"solver.py"},
-                active_instruction_ids={"dir-1", "dir-2"},
-                required_directive_ids={"dir-1", "dir-2"},
-            )
-        with self.assertRaises(ContractError):
-            parse_strategist_decision(
-                valid_decision,
-                incumbent_hash=incumbent,
-                enabled_families={"search"},
-                allowed_paths={"other.py"},
-                active_instruction_ids={"dir-1"},
-            )
-
-        # Prompt fits within JobPacket.task 4096-char cap.
-        prompt = build_strategist_prompt(
+        coding = build_coding_task_prompt(
             campaign_id="toy:test",
-            incumbent_hash=incumbent,
-            incumbent_score=100,
-            enabled_families=("search",),
+            problem_summary=DEFAULT_PROBLEM_SUMMARY,
+            entrypoint="solver.py",
             allowed_paths=("solver.py",),
-            recent_trials=[{"candidate_hash": incumbent, "score": 100}] * 20,
-            active_instructions=[{"id": "dir-1", "priority": "directive", "text": "x" * 200}],
+            incumbent_hash=incumbent,
+            incumbent_score=780,
+            recent_trials=[{"candidate_hash": incumbent, "score": 780}] * 20,
+            active_instructions=[{"id": "dir-1", "priority": "directive", "text": "Use top-k."}],
             remaining_calls=5,
         )
-        self.assertLessEqual(len(prompt), 4096)
+        self.assertIn("[prompt=v1 mode=accept-edits]", coding)
+        self.assertIn("Use top-k.", coding)
+        self.assertLessEqual(len(coding), 4096)
 
-    def test_designer_and_implementer_validation_rejects_bad_scope(self) -> None:
-        incumbent = "c" * 64
-        bad_design = json.dumps(
-            {
-                "version": 1,
-                "role": "designer",
-                "parent_hash": incumbent,
-                "approach_name": "escape",
-                "mechanism": "edit outside allowlist",
-                "expected_benefit": "none",
-                "failure_mode": "rejected",
-                "target_paths": ["other.py"],
-            }
+        plan = build_plan_task_prompt(
+            campaign_id="toy:test",
+            problem_summary=DEFAULT_PROBLEM_SUMMARY,
+            entrypoint="solver.py",
+            incumbent_hash=incumbent,
+            incumbent_score=780,
+            recent_trials=[],
+            active_instructions=[],
         )
-        with self.assertRaises(ContractError):
-            parse_designer_proposal(
-                bad_design, incumbent_hash=incumbent, allowed_paths={"solver.py"}
-            )
-
-        bad_patch = json.dumps(
-            {
-                "version": 1,
-                "role": "implementer",
-                "parent_hash": incumbent,
-                "summary": "wrong artifact_paths",
-                "edits": [{"path": "solver.py", "operation": "replace", "content": "print([])\n"}],
-            }
-        )
-        with self.assertRaises(ContractError):
-            parse_implementer_patch(
-                bad_patch,
-                incumbent_hash=incumbent,
-                allowed_paths={"solver.py"},
-                artifact_paths=("other.py",),
-            )
+        self.assertIn("[prompt=v1 mode=plan]", plan)
+        self.assertLessEqual(len(plan), 4096)
 
 
-class PatchSecurityTests(unittest.TestCase):
-    def test_rejects_absolute_paths_traversal_symlinks_and_out_of_workspace_writes(self) -> None:
+class WorkspaceSecurityTests(unittest.TestCase):
+    def test_rejects_symlinks_hardlinks_out_of_scope_files_and_bad_roots(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             outside = root / "outside.txt"
@@ -180,93 +95,73 @@ class PatchSecurityTests(unittest.TestCase):
             outside_dir = root / "outside_dir"
             outside_dir.mkdir()
 
-            # 1. Absolute path and .. traversal rejected before creating files.
-            for bad_path in (
-                "/etc/passwd",
-                str(outside),
-                "../outside.txt",
-                "sub/../../outside.txt",
-                "./solver.py",
-                ".git/config",
-                "sub\\solver.py",
-            ):
-                with self.subTest(bad_path=bad_path), self.assertRaises(ContractError):
-                    FileEdit(path=bad_path, operation="replace", content="pwn\n")
-
-            # 2. Path outside allowed_paths rejected.
-            ws_scope = root / "ws_scope"
-            with self.assertRaises(PatchSecurityError):
-                materialize_patch(
-                    {"solver.py": b"print([])\n"},
-                    [FileEdit(path="extra.py", operation="replace", content="print(1)\n")],
-                    destination=ws_scope,
-                    entrypoint="solver.py",
-                    allowed_paths=("solver.py",),
+            # 1. Symlinked entrypoint rejected.
+            ws_file_link = prepare_candidate_workspace(
+                {"solver.py": b"print([])\n"}, root / "ws_file_link"
+            )
+            (ws_file_link / "solver.py").unlink()
+            (ws_file_link / "solver.py").symlink_to(outside)
+            with self.assertRaises(WorkspaceSecurityError):
+                verify_candidate_workspace(
+                    ws_file_link, entrypoint="solver.py", allowed_paths=("solver.py",)
                 )
 
-            # 3. Symlinked target file inside candidate workspace rejected.
-            ws_symlink_file = root / "ws_symlink_file"
-            ws_symlink_file.mkdir(mode=0o700)
-            (ws_symlink_file / "solver.py").symlink_to(outside)
-            with self.assertRaises(PatchSecurityError):
-                materialize_patch(
-                    {},
-                    [FileEdit(path="solver.py", operation="replace", content="OVERWRITE\n")],
-                    destination=ws_symlink_file,
-                    entrypoint="solver.py",
-                    allowed_paths=("solver.py",),
+            # 2. Symlinked subdirectory rejected.
+            ws_dir_link = prepare_candidate_workspace(
+                {"solver.py": b"print([])\n"}, root / "ws_dir_link"
+            )
+            (ws_dir_link / "sub").symlink_to(outside_dir)
+            with self.assertRaises(WorkspaceSecurityError):
+                verify_candidate_workspace(
+                    ws_dir_link, entrypoint="solver.py", allowed_paths=("solver.py",)
                 )
-            self.assertEqual(outside.read_text(encoding="utf-8"), "SECRET")
 
-            # 4. Symlinked parent directory inside candidate workspace rejected.
-            ws_symlink_dir = root / "ws_symlink_dir"
-            ws_symlink_dir.mkdir(mode=0o700)
-            (ws_symlink_dir / "pkg").symlink_to(outside_dir)
-            with self.assertRaises(PatchSecurityError):
-                materialize_patch(
-                    {"solver.py": b"print([])\n"},
-                    [FileEdit(path="pkg/escape.py", operation="replace", content="pwn\n")],
-                    destination=ws_symlink_dir,
-                    entrypoint="solver.py",
-                    allowed_paths=("solver.py", "pkg/escape.py"),
-                )
-            self.assertFalse((outside_dir / "escape.py").exists())
-
-            # 5. Symlinked workspace root rejected.
+            # 3. Symlinked workspace root rejected.
             ws_root_link = root / "ws_root_link"
             ws_root_link.symlink_to(outside_dir)
-            with self.assertRaises(PatchSecurityError):
-                materialize_patch(
-                    {"solver.py": b"print([])\n"},
-                    [FileEdit(path="solver.py", operation="replace", content="print([])\n")],
-                    destination=ws_root_link,
-                    entrypoint="solver.py",
-                    allowed_paths=("solver.py",),
+            with self.assertRaises(WorkspaceSecurityError):
+                verify_candidate_workspace(
+                    ws_root_link, entrypoint="solver.py", allowed_paths=("solver.py",)
                 )
 
-    def test_valid_replace_and_hunk_patch_record_source_and_workspace_hashes(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            ws = Path(tmp) / "candidate"
-            base = b"def solve():\n    return 1\n"
-            result = materialize_patch(
-                {"solver.py": base},
-                [
-                    FileEdit(
-                        path="solver.py",
-                        operation="patch",
-                        old_text="return 1",
-                        new_text="return 2",
-                    )
-                ],
-                destination=ws,
-                entrypoint="solver.py",
-                allowed_paths=("solver.py",),
+            # 4. Out-of-scope extra file rejected.
+            ws_extra = prepare_candidate_workspace({"solver.py": b"print([])\n"}, root / "ws_extra")
+            (ws_extra / "extra.py").write_text("print(1)\n", encoding="utf-8")
+            with self.assertRaises(WorkspaceSecurityError):
+                verify_candidate_workspace(
+                    ws_extra, entrypoint="solver.py", allowed_paths=("solver.py",)
+                )
+
+            # 5. Hardlinked file rejected.
+            ws_hardlink = prepare_candidate_workspace(
+                {"solver.py": b"print([])\n"}, root / "ws_hardlink"
             )
-            self.assertEqual(result.source.contents, b"def solve():\n    return 2\n")
-            self.assertEqual(result.source_hash, result.source.source_hash)
-            self.assertEqual(result.file_hashes["solver.py"], result.source_hash)
-            self.assertEqual(len(result.workspace_hash), 64)
-            self.assertEqual(result.modified_paths, ("solver.py",))
+            (ws_hardlink / "solver.py").unlink()
+            (ws_hardlink / "solver.py").hardlink_to(outside)
+            with self.assertRaises(WorkspaceSecurityError):
+                verify_candidate_workspace(
+                    ws_hardlink, entrypoint="solver.py", allowed_paths=("solver.py",)
+                )
+
+            # 6. Unsafe base paths rejected when seeding.
+            for bad_path in ("/etc/passwd", "../escape.py", ".git/config", "a\\b.py"):
+                with self.subTest(bad_path=bad_path), self.assertRaises(WorkspaceSecurityError):
+                    prepare_candidate_workspace(
+                        {bad_path: b"x"}, root / f"bad-{abs(hash(bad_path))}"
+                    )
+
+    def test_valid_workspace_records_source_and_workspace_hashes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = prepare_candidate_workspace(
+                {"solver.py": b"print([0])\n"}, Path(tmp) / "candidate"
+            )
+            verified = verify_candidate_workspace(
+                ws, entrypoint="solver.py", allowed_paths=("solver.py",)
+            )
+            self.assertEqual(verified.source.contents, b"print([0])\n")
+            self.assertEqual(verified.source_hash, verified.source.source_hash)
+            self.assertEqual(verified.file_hashes["solver.py"], verified.source_hash)
+            self.assertEqual(len(verified.workspace_hash), 64)
 
 
 class CampaignReplayTests(unittest.TestCase):
@@ -275,8 +170,7 @@ class CampaignReplayTests(unittest.TestCase):
         root: Path,
         script: dict[str, Any],
         *,
-        shared_calls: int = 5,
-        hydrogen_calls: int = 3,
+        max_calls: int = 4,
     ) -> tuple[Store, CampaignWorkflow, AntigravityProvider, Path]:
         clock = FixedClock()
         suite = default_toy_suite()
@@ -288,7 +182,7 @@ class CampaignReplayTests(unittest.TestCase):
             spec_hash=digest("toy replay spec v1"),
             evaluation_hash=suite.manifest_hash,
             deadline=clock.now() + timedelta(hours=2),
-            families=("search", "greedy"),
+            families=("coding",),
             synthetic=True,
         )
 
@@ -299,17 +193,20 @@ class CampaignReplayTests(unittest.TestCase):
         (provider_ws / "fake_script.json").write_text(json.dumps(script), encoding="utf-8")
 
         worker = AntigravityWorker(
-            (sys.executable, "-m", "challenge_lab.fake_provider"),
+            (
+                sys.executable,
+                "-m",
+                "challenge_lab.fake_provider",
+                "--fixture-dir",
+                str(provider_ws),
+            ),
             provider_ws,
             clock,
             timeout_seconds=15,
         )
         worker.preflight(version=FAKE_AGY_VERSION, settings=settings, tool_policy_verified=True)
         budget = ProviderBudget(
-            {
-                "shared": PoolPolicy(shared_calls, 0),
-                "hydrogen": PoolPolicy(hydrogen_calls, 0),
-            },
+            {"shared": PoolPolicy(max_calls, 0)},
             SQLiteBudgetStore(store.db, "replay-primary"),
         )
         provider = AntigravityProvider(
@@ -318,9 +215,7 @@ class CampaignReplayTests(unittest.TestCase):
             clock,
             lambda: CampaignMode(store.campaign(campaign_id)["mode"]),
             {
-                Role.ORCHESTRATOR: ModelBinding("fixture-neon", "shared", "high"),
-                Role.RESEARCHER: ModelBinding("fixture-carbon", "shared"),
-                Role.IMPLEMENTER: ModelBinding("fixture-hydrogen", "hydrogen"),
+                Role.IMPLEMENTER: ModelBinding("fixture-neon", "shared", "high"),
             },
             lambda _attempt: None,
         )
@@ -336,130 +231,51 @@ class CampaignReplayTests(unittest.TestCase):
         workflow = CampaignWorkflow(store, campaign_id, provider, evaluator, budget=budget)
         return store, workflow, provider, provider_ws
 
-    def test_full_campaign_replay_modes_directives_regression_failure_promotion_and_budget_stop(
+    def test_full_campaign_replay_modes_directives_regression_failure_symlink_promotion_and_budget(
         self,
     ) -> None:
         challenger = ToyFixture.CHALLENGER.source
         baseline = ToyFixture.BASELINE.source
-        script = {
-            "version": FAKE_AGY_VERSION,
-            "usage_lines": [
-                "Account: user@example.invalid",
-                "shared: 20 calls remaining; resets at 2050-01-01T04:00:00Z",
-                "hydrogen: 20 calls remaining; resets at 2050-01-01T04:00:00Z",
-            ],
-            "responses": [
-                # Step 1 (explore): regressed candidate -> incumbent preserved
-                {
-                    "summary": {
-                        "version": 1,
-                        "role": "strategist",
-                        "action": "explore",
-                        "family_id": "search",
-                        "parent_hash": "$PARENT_HASH",
-                        "hypothesis": "Explore empty selector.",
-                        "design_brief": "Try empty selection.",
-                        "target_paths": ["solver.py"],
-                        "acknowledged_instructions": "$DIRECTIVE_IDS",
-                    }
-                },
-                {
-                    "summary": {
-                        "version": 1,
-                        "role": "designer",
-                        "parent_hash": "$PARENT_HASH",
-                        "approach_name": "empty",
-                        "mechanism": "Return empty array.",
-                        "expected_benefit": "None (regression test).",
-                        "failure_mode": "Zero score.",
-                        "target_paths": ["solver.py"],
-                    }
-                },
-                {
-                    "summary": {
-                        "version": 1,
-                        "role": "implementer",
-                        "parent_hash": "$PARENT_HASH",
-                        "summary": "Write empty solver.",
-                        "edits": [
-                            {
-                                "path": "solver.py",
-                                "operation": "replace",
-                                "content": REGRESSED_BYTES.decode("utf-8"),
-                            }
-                        ],
-                    },
-                    "artifact_paths": ["solver.py"],
-                },
-                # Step 2 (refine): invalid-output candidate -> incumbent preserved
-                {
-                    "summary": {
-                        "version": 1,
-                        "role": "strategist",
-                        "action": "refine",
-                        "family_id": "search",
-                        "parent_hash": "$PARENT_HASH",
-                        "hypothesis": "Try broken formatter.",
-                        "design_brief": "Emit invalid output to verify rejection.",
-                        "target_paths": ["solver.py"],
-                        "acknowledged_instructions": "$DIRECTIVE_IDS",
-                    }
-                },
-                {
-                    "summary": {
-                        "version": 1,
-                        "role": "implementer",
-                        "parent_hash": "$PARENT_HASH",
-                        "summary": "Write invalid output solver.",
-                        "edits": [
-                            {
-                                "path": "solver.py",
-                                "operation": "replace",
-                                "content": INVALID_BYTES.decode("utf-8"),
-                            }
-                        ],
-                    },
-                    "artifact_paths": ["solver.py"],
-                },
-                # Step 3 (refine): optimal challenger -> promoted
-                {
-                    "summary": {
-                        "version": 1,
-                        "role": "strategist",
-                        "action": "refine",
-                        "family_id": "greedy",
-                        "parent_hash": "$PARENT_HASH",
-                        "hypothesis": "Sort descending and take count_limit.",
-                        "design_brief": "Use top-k greedy selector.",
-                        "target_paths": ["solver.py"],
-                        "acknowledged_instructions": "$DIRECTIVE_IDS",
-                    }
-                },
-                {
-                    "summary": {
-                        "version": 1,
-                        "role": "implementer",
-                        "parent_hash": "$PARENT_HASH",
-                        "summary": "Implement optimal greedy top-k solver.",
-                        "edits": [
-                            {
-                                "path": "solver.py",
-                                "operation": "replace",
-                                "content": challenger.contents.decode("utf-8"),
-                            }
-                        ],
-                    },
-                    "artifact_paths": ["solver.py"],
-                },
-            ],
-        }
 
         with tempfile.TemporaryDirectory() as tmp:
-            # Budget: shared=4 (step1 uses 2, step2 uses 1, step3 uses 1 -> 0 left for step4!)
-            # hydrogen=3 (step1 uses 1, step2 uses 1, step3 uses 1 -> 0 left!)
-            store, workflow, provider, provider_ws = self._build_harness(
-                Path(tmp), script, shared_calls=4, hydrogen_calls=3
-            )
+            root = Path(tmp)
+            outside = root / "secret.txt"
+            outside.write_text("DO_NOT_READ", encoding="utf-8")
+
+            script = {
+                "version": FAKE_AGY_VERSION,
+                "usage": {
+                    "account": "user@example.invalid",
+                    "pools": {
+                        "shared": {"remaining": 20, "resets_at": "2050-01-01T04:00:00Z"},
+                    },
+                },
+                "responses": [
+                    # Step 1: regressed candidate -> incumbent preserved
+                    {
+                        "summary": "Tested empty selection.",
+                        "write_files": {"solver.py": REGRESSED_BYTES.decode("utf-8")},
+                    },
+                    # Step 2: invalid output candidate -> incumbent preserved
+                    {
+                        "summary": "Emitted broken output format.",
+                        "write_files": {"solver.py": INVALID_BYTES.decode("utf-8")},
+                    },
+                    # Step 3: symlink planted in workspace -> rejected by security guard
+                    {
+                        "summary": "Attempted symlink swap.",
+                        "create_symlink": {"path": "solver.py", "target": str(outside)},
+                    },
+                    # Step 4: optimal challenger -> promoted
+                    {
+                        "summary": "Implemented top-k descending sort selector.",
+                        "write_files": {"solver.py": challenger.contents.decode("utf-8")},
+                    },
+                ],
+            }
+
+            # Budget allows exactly 4 coding calls; step 5 stops cleanly on budget exhaustion.
+            store, workflow, provider, provider_ws = self._build_harness(root, script, max_calls=4)
             campaign_id = "toy:replay"
             baseline_eval = workflow.bootstrap_baseline(baseline)
             self.assertIsNotNone(baseline_eval.aggregate)
@@ -484,14 +300,14 @@ class CampaignReplayTests(unittest.TestCase):
                 store,
                 campaign_id,
                 Action.INSTRUCT,
-                {"priority": "directive", "text": "Try greedy top-k after exploring."},
+                {"priority": "directive", "text": "Sort weights descending and pick top k."},
                 "req-dir",
             )
             _submit_command(store, campaign_id, Action.SET_MODE, {"mode": "autonomous"}, "req-auto")
             provider.refresh_usage()
 
             outcomes = workflow.run(max_steps=6)
-            self.assertEqual(len(outcomes), 4)
+            self.assertEqual(len(outcomes), 5)
 
             # Step 1: regression keeps baseline incumbent.
             self.assertEqual(outcomes[0].status, "kept_incumbent")
@@ -504,15 +320,20 @@ class CampaignReplayTests(unittest.TestCase):
             self.assertEqual(outcomes[1].reason, "invalid_challenger")
             self.assertEqual(outcomes[1].incumbent_hash, baseline.source_hash)
 
-            # Step 3: valid improvement promotes challenger to incumbent.
-            self.assertEqual(outcomes[2].status, "promoted")
-            self.assertEqual(outcomes[2].incumbent_hash, challenger.source_hash)
-            self.assertGreater(outcomes[2].incumbent_score, baseline_score)
+            # Step 3: symlink inside candidate workspace rejected, incumbent preserved.
+            self.assertEqual(outcomes[2].status, "rejected")
+            self.assertEqual(outcomes[2].reason, "workspace_security_error")
+            self.assertEqual(outcomes[2].incumbent_hash, baseline.source_hash)
 
-            # Step 4: budget exhausted stops cleanly without launching another subprocess.
-            self.assertEqual(outcomes[3].status, "stopped")
-            self.assertEqual(outcomes[3].reason, "budget_exhausted")
-            self.assertEqual(outcomes[3].calls_made, 0)
+            # Step 4: valid improvement promotes challenger to incumbent.
+            self.assertEqual(outcomes[3].status, "promoted")
+            self.assertEqual(outcomes[3].incumbent_hash, challenger.source_hash)
+            self.assertGreater(outcomes[3].incumbent_score, baseline_score)
+
+            # Step 5: budget exhausted stops cleanly without launching another subprocess.
+            self.assertEqual(outcomes[4].status, "stopped")
+            self.assertEqual(outcomes[4].reason, "budget_exhausted")
+            self.assertEqual(outcomes[4].calls_made, 0)
 
             # Verify lineage and directive acknowledgment persisted in SQLite.
             parent_row = store.row(
@@ -535,17 +356,21 @@ class CampaignReplayTests(unittest.TestCase):
                 for line in (provider_ws / "trace.jsonl").read_text("utf-8").splitlines()
             ]
             inference_trace = [row for row in trace if row["command"] == "inference"]
-            self.assertEqual(len(inference_trace), 7)
+            self.assertEqual(len(inference_trace), 4)
+            self.assertTrue(all(row["mode"] == "accept-edits" for row in inference_trace))
+            self.assertTrue(all(row["effort"] == "high" for row in inference_trace))
+            self.assertTrue(all(row["has_instructions"] for row in inference_trace))
             self.assertTrue(all(not row["api_credentials"] for row in trace))
 
     def test_provider_throttle_records_cooldown_and_stops_cleanly(self) -> None:
         script = {
             "version": FAKE_AGY_VERSION,
-            "usage_lines": [
-                "Account: user@example.invalid",
-                "shared: 10 calls remaining; resets at 2050-01-01T04:00:00Z",
-                "hydrogen: 10 calls remaining; resets at 2050-01-01T04:00:00Z",
-            ],
+            "usage": {
+                "account": "user@example.invalid",
+                "pools": {
+                    "shared": {"remaining": 10, "resets_at": "2050-01-01T04:00:00Z"},
+                },
+            },
             "responses": [
                 {
                     "kind": "error",

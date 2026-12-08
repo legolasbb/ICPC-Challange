@@ -1,4 +1,4 @@
-"""Lean agent campaign loop wired to controller store, evaluator, and Antigravity provider."""
+"""Lean Option-1 agent campaign loop: `agy` edits isolated candidate workspaces directly."""
 
 import json
 from collections.abc import Callable, Mapping
@@ -6,12 +6,12 @@ from dataclasses import dataclass
 from datetime import timedelta
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Protocol
 from uuid import uuid4
 
-from ._wire import ContractError, dump_json
+from ._wire import dump_json
 from .actions import MAINTENANCE_FAMILY, apply_pending
-from .antigravity import AntigravityProvider, Attempt, Status
+from .antigravity import AgentMode, AntigravityProvider, Attempt, Status
 from .clock import Clock
 from .contracts import CampaignMode, JobPacket, Role
 from .evaluation import (
@@ -27,22 +27,16 @@ from .evaluation import (
     evaluate_pair,
     score_case,
 )
-from .patching import PatchSecurityError, materialize_patch
-from .prompts import (
-    DesignerProposal,
-    ImplementerPatch,
-    StrategistDecision,
-    build_designer_prompt,
-    build_implementer_prompt,
-    build_strategist_prompt,
-    parse_designer_proposal,
-    parse_implementer_patch,
-    parse_strategist_decision,
-)
+from .prompts import DEFAULT_PROBLEM_SUMMARY, build_coding_task_prompt
 from .provider_budget import BudgetReason, ProviderBudget
 from .runner import CandidateSource, DockerRunner, Execution, RunStatus
 from .store import Store, digest, json_text
 from .toy import ToyInstance
+from .workspace import (
+    WorkspaceSecurityError,
+    prepare_candidate_workspace,
+    verify_candidate_workspace,
+)
 
 _BUDGET_STOP_REASONS = {BudgetReason.EXHAUSTED, BudgetReason.RESERVE_REQUIRED}
 _COOLDOWN_REASONS = {BudgetReason.COOLDOWN, Status.THROTTLED}
@@ -264,11 +258,11 @@ class StepOutcome:
     candidate_hash: str | None = None
     candidate_score: float | int | None = None
     calls_made: int = 0
-    decision_action: str | None = None
+    agent_summary: str | None = None
 
 
 class CampaignWorkflow:
-    """Runs Strategist -> (Designer) -> Implementer -> Patch -> Evaluate -> Promote/Keep."""
+    """Copy incumbent -> run `agy` in isolated dir -> verify safety -> evaluate -> promote/keep."""
 
     def __init__(
         self,
@@ -279,7 +273,9 @@ class CampaignWorkflow:
         *,
         entrypoint: str = "solver.py",
         allowed_paths: tuple[str, ...] = ("solver.py",),
-        implementer_role: Role = Role.IMPLEMENTER,
+        problem_summary: str = DEFAULT_PROBLEM_SUMMARY,
+        agent_role: Role = Role.IMPLEMENTER,
+        family_id: str | None = None,
         step_timeout_seconds: int = 120,
         budget: ProviderBudget | None = None,
         clock: Clock | None = None,
@@ -290,7 +286,9 @@ class CampaignWorkflow:
         self.evaluator = evaluator
         self.entrypoint = entrypoint
         self.allowed_paths = allowed_paths
-        self.implementer_role = implementer_role
+        self.problem_summary = problem_summary
+        self.agent_role = agent_role
+        self.family_id = family_id
         self.step_timeout_seconds = step_timeout_seconds
         self.budget = budget
         self.clock = clock if clock is not None else store.clock
@@ -397,14 +395,19 @@ class CampaignWorkflow:
                 candidates.append(min(pool_rem))
         return min(candidates) if candidates else None
 
-    def _enabled_families(self) -> tuple[str, ...]:
+    def _select_family(self) -> str | None:
         rows = self.store.db.execute(
             "SELECT id FROM families WHERE campaign_id = ? AND enabled = 1 AND id != ? ORDER BY id",
             (self.campaign_id, MAINTENANCE_FAMILY),
         ).fetchall()
-        return tuple(row["id"] for row in rows)
+        enabled = [row["id"] for row in rows]
+        if not enabled:
+            return None
+        if self.family_id is not None:
+            return self.family_id if self.family_id in enabled else None
+        return enabled[0]
 
-    def _active_instructions(self) -> list[dict[str, Any]]:
+    def _active_instructions(self) -> list[dict[str, object]]:
         rows = self.store.db.execute(
             "SELECT id, priority, text, state FROM instructions "
             "WHERE campaign_id = ? AND state IN ('pending', 'delivered', 'acknowledged') "
@@ -413,7 +416,7 @@ class CampaignWorkflow:
         ).fetchall()
         return [dict(row) for row in rows]
 
-    def _recent_trials(self) -> list[dict[str, Any]]:
+    def _recent_trials(self) -> list[dict[str, object]]:
         rows = self.store.db.execute(
             "SELECT hash, raw_score, validated, approved FROM candidates "
             "WHERE campaign_id = ? ORDER BY rowid DESC LIMIT 8",
@@ -438,19 +441,11 @@ class CampaignWorkflow:
                 (self.campaign_id, now),
             )
 
-    def _mark_instructions(
-        self, delivered_ids: list[str], acknowledged_ids: tuple[str, ...]
-    ) -> None:
-        if not delivered_ids and not acknowledged_ids:
+    def _acknowledge_instructions(self, instruction_ids: list[str]) -> None:
+        if not instruction_ids:
             return
         with self.store.write():
-            for inst_id in delivered_ids:
-                self.store.db.execute(
-                    "UPDATE instructions SET state = 'delivered' "
-                    "WHERE campaign_id = ? AND id = ? AND state = 'pending'",
-                    (self.campaign_id, inst_id),
-                )
-            for inst_id in acknowledged_ids:
+            for inst_id in instruction_ids:
                 self.store.db.execute(
                     "UPDATE instructions SET state = 'acknowledged' "
                     "WHERE campaign_id = ? AND id = ? AND state IN ('pending', 'delivered')",
@@ -464,12 +459,12 @@ class CampaignWorkflow:
         family_id: str,
         evaluation_hash: str,
         attempt: Attempt,
-        hypothesis: str,
+        workspace_name: str,
     ) -> None:
         now = self.store.now()
         succeeded = attempt.status is Status.SUCCESS
         launched = attempt.exit_code is not None or attempt.reconciliation_required
-        input_data = {"hypothesis": hypothesis, "role": str(packet.role)}
+        input_data = {"hypothesis": attempt.result.summary[:256], "role": str(packet.role)}
         input_hash = digest({"job_id": packet.job_id, "input": input_data})
         attempt_id = uuid4().hex
         with self.store.write():
@@ -498,7 +493,7 @@ class CampaignWorkflow:
                 (
                     attempt_id,
                     packet.job_id,
-                    attempt_id,
+                    workspace_name,
                     now,
                     now,
                     attempt.status.value,
@@ -593,44 +588,8 @@ class CampaignWorkflow:
             calls_made=calls_made,
         )
 
-    def _call_role(
-        self,
-        *,
-        role: Role,
-        parent_hash: str,
-        spec_hash: str,
-        evaluation_hash: str,
-        family_id: str,
-        task: str,
-        allowed_paths: tuple[str, ...],
-        hypothesis: str,
-    ) -> Attempt:
-        packet = JobPacket(
-            job_id=f"wf:{role.value}:{uuid4().hex[:12]}",
-            campaign_id=self.campaign_id,
-            role=role,
-            parent_hash=parent_hash,
-            spec_hash=spec_hash,
-            task=task,
-            deadline=self.clock.now() + timedelta(seconds=self.step_timeout_seconds),
-            allowed_paths=allowed_paths,
-        )
-        attempt = self.provider.run_attempt(packet)
-        self._record_provider_attempt(
-            packet=packet,
-            family_id=family_id,
-            evaluation_hash=evaluation_hash,
-            attempt=attempt,
-            hypothesis=hypothesis,
-        )
-        return attempt
-
-    def _record_rejection(self, reason: str) -> None:
-        with self.store.write():
-            self.store.event(self.campaign_id, "workflow_rejected", reason=reason)
-
     def step(self) -> StepOutcome:
-        """Execute one bounded campaign iteration while honoring controller modes and limits."""
+        """Execute one Option-1 coding trial: seed workspace -> run `agy` -> verify -> evaluate."""
         apply_pending(self.store)
         self._expire_instructions()
         campaign = self.store.campaign(self.campaign_id)
@@ -659,204 +618,101 @@ class CampaignWorkflow:
         if limits["max_calls"] > 0 and calls_used >= limits["max_calls"] - limits["reserve_calls"]:
             return StepOutcome("stopped", "call_budget_exhausted", incumbent_hash, incumbent_score)
 
-        enabled_families = self._enabled_families()
-        if not enabled_families:
+        family_id = self._select_family()
+        if family_id is None:
             return StepOutcome("blocked", "family_disabled", incumbent_hash, incumbent_score)
 
         incumbent_bytes = self.store.artifacts.read(incumbent_hash)
         incumbent_source = CandidateSource(incumbent_bytes)
-        incumbent_text = incumbent_bytes.decode("utf-8")
         instructions = self._active_instructions()
-        active_ids = [item["id"] for item in instructions]
-        directive_ids = [item["id"] for item in instructions if item["priority"] == "directive"]
+        instruction_ids = [str(item["id"]) for item in instructions]
         recent_trials = self._recent_trials()
 
-        calls_made = 0
+        # 1. Seed a fresh isolated candidate directory with the current incumbent.
+        candidate_dir = self.store.workspaces / f"cand-{uuid4().hex[:12]}"
+        prepare_candidate_workspace({self.entrypoint: incumbent_bytes}, candidate_dir)
 
-        # 1. Strategist (Neon): choose next hypothesis/experiment.
-        strat_prompt = build_strategist_prompt(
+        # 2. Delegate the coding task directly to unmodified `agy` inside `candidate_dir`.
+        task_prompt = build_coding_task_prompt(
             campaign_id=self.campaign_id,
+            problem_summary=self.problem_summary,
+            entrypoint=self.entrypoint,
+            allowed_paths=self.allowed_paths,
             incumbent_hash=incumbent_hash,
             incumbent_score=incumbent_score,
-            enabled_families=enabled_families,
-            allowed_paths=self.allowed_paths,
             recent_trials=recent_trials,
             active_instructions=instructions,
             remaining_calls=self._remaining_calls_hint(limits, calls_used),
         )
-        strat_attempt = self._call_role(
-            role=Role.ORCHESTRATOR,
+        packet = JobPacket(
+            job_id=f"wf:code:{uuid4().hex[:12]}",
+            campaign_id=self.campaign_id,
+            role=self.agent_role,
             parent_hash=incumbent_hash,
             spec_hash=campaign["spec_hash"],
-            evaluation_hash=campaign["evaluation_hash"],
-            family_id=MAINTENANCE_FAMILY,
-            task=strat_prompt,
+            task=task_prompt,
+            deadline=self.clock.now() + timedelta(seconds=self.step_timeout_seconds),
             allowed_paths=self.allowed_paths,
-            hypothesis="strategist_plan",
         )
-        calls_made += int(strat_attempt.exit_code is not None)
-        if strat_attempt.status is not Status.SUCCESS:
-            return self._handle_provider_failure(
-                strat_attempt,
-                incumbent_hash=incumbent_hash,
-                incumbent_score=incumbent_score,
-                calls_made=calls_made,
-            )
-
-        try:
-            decision: StrategistDecision = parse_strategist_decision(
-                strat_attempt.result.summary,
-                incumbent_hash=incumbent_hash,
-                enabled_families=enabled_families,
-                allowed_paths=self.allowed_paths,
-                active_instruction_ids=active_ids,
-                required_directive_ids=directive_ids,
-            )
-        except ContractError as error:
-            self._record_rejection(f"invalid_strategist_decision:{error}")
-            return StepOutcome(
-                "rejected",
-                "invalid_strategist_decision",
-                incumbent_hash,
-                incumbent_score,
-                calls_made=calls_made,
-            )
-
-        self._mark_instructions(active_ids, decision.acknowledged_instructions)
-        if decision.action == "stop":
-            with self.store.write():
-                self.store.event(self.campaign_id, "strategist_stopped", reason=decision.hypothesis)
-            return StepOutcome(
-                "stopped",
-                "strategist_stopped",
-                incumbent_hash,
-                incumbent_score,
-                calls_made=calls_made,
-                decision_action="stop",
-            )
-
-        # 2. Designer (Carbon): propose algorithmic idea/hybrid when exploring.
-        proposal: DesignerProposal | None = None
-        target_paths = decision.target_paths
-        if decision.action == "explore":
-            design_prompt = build_designer_prompt(
-                decision=decision,
-                incumbent_score=incumbent_score,
-                recent_trials=recent_trials,
-                incumbent_files={self.entrypoint: incumbent_text},
-            )
-            design_attempt = self._call_role(
-                role=Role.RESEARCHER,
-                parent_hash=incumbent_hash,
-                spec_hash=campaign["spec_hash"],
-                evaluation_hash=campaign["evaluation_hash"],
-                family_id=decision.family_id,
-                task=design_prompt,
-                allowed_paths=decision.target_paths,
-                hypothesis=decision.hypothesis,
-            )
-            calls_made += int(design_attempt.exit_code is not None)
-            if design_attempt.status is not Status.SUCCESS:
-                return self._handle_provider_failure(
-                    design_attempt,
-                    incumbent_hash=incumbent_hash,
-                    incumbent_score=incumbent_score,
-                    calls_made=calls_made,
-                )
-            try:
-                proposal = parse_designer_proposal(
-                    design_attempt.result.summary,
-                    incumbent_hash=incumbent_hash,
-                    allowed_paths=decision.target_paths,
-                )
-            except ContractError as error:
-                self._record_rejection(f"invalid_designer_proposal:{error}")
-                return StepOutcome(
-                    "rejected",
-                    "invalid_designer_proposal",
-                    incumbent_hash,
-                    incumbent_score,
-                    calls_made=calls_made,
-                    decision_action=decision.action,
-                )
-            target_paths = proposal.target_paths
-
-        # 3. Implementer (Neon senior / Hydrogen): emit scoped file patch.
-        impl_prompt = build_implementer_prompt(
-            decision=decision,
-            proposal=proposal,
-            incumbent_files={self.entrypoint: incumbent_text},
+        attempt = self.provider.run_attempt(
+            packet,
+            workspace=candidate_dir,
+            agent_mode=AgentMode.ACCEPT_EDITS,
         )
-        impl_attempt = self._call_role(
-            role=self.implementer_role,
-            parent_hash=incumbent_hash,
-            spec_hash=campaign["spec_hash"],
+        calls_made = int(attempt.exit_code is not None)
+        self._record_provider_attempt(
+            packet=packet,
+            family_id=family_id,
             evaluation_hash=campaign["evaluation_hash"],
-            family_id=decision.family_id,
-            task=impl_prompt,
-            allowed_paths=target_paths,
-            hypothesis=decision.hypothesis,
+            attempt=attempt,
+            workspace_name=candidate_dir.name,
         )
-        calls_made += int(impl_attempt.exit_code is not None)
-        if impl_attempt.status is not Status.SUCCESS:
+        if attempt.status is not Status.SUCCESS:
             return self._handle_provider_failure(
-                impl_attempt,
+                attempt,
                 incumbent_hash=incumbent_hash,
                 incumbent_score=incumbent_score,
                 calls_made=calls_made,
             )
 
-        try:
-            patch: ImplementerPatch = parse_implementer_patch(
-                impl_attempt.result.summary,
-                incumbent_hash=incumbent_hash,
-                allowed_paths=target_paths,
-                artifact_paths=impl_attempt.result.artifact_paths,
-            )
-        except ContractError as error:
-            self._record_rejection(f"invalid_implementer_patch:{error}")
-            return StepOutcome(
-                "rejected",
-                "invalid_implementer_patch",
-                incumbent_hash,
-                incumbent_score,
-                calls_made=calls_made,
-                decision_action=decision.action,
-            )
+        self._acknowledge_instructions(instruction_ids)
+        agent_summary = attempt.result.summary
 
-        # 4. Materialize scoped patch into an isolated candidate workspace.
-        candidate_dir = self.store.workspaces / f"cand-{uuid4().hex[:12]}"
+        # 3. Verify workspace safety (no symlinks, escapes, or out-of-scope files) and hash source.
         try:
-            materialized = materialize_patch(
-                {self.entrypoint: incumbent_bytes},
-                patch.edits,
-                destination=candidate_dir,
+            verified = verify_candidate_workspace(
+                candidate_dir,
                 entrypoint=self.entrypoint,
+                allowed_paths=self.allowed_paths,
                 parent_hash=incumbent_hash,
-                allowed_paths=target_paths,
             )
-        except (PatchSecurityError, ValueError) as error:
-            self._record_rejection(f"patch_materialization_rejected:{error}")
+        except (WorkspaceSecurityError, ValueError) as error:
+            with self.store.write():
+                self.store.event(
+                    self.campaign_id,
+                    "workspace_rejected",
+                    reason=str(error)[:256],
+                    job_id=packet.job_id,
+                )
             return StepOutcome(
-                "rejected",
-                "patch_rejected",
-                incumbent_hash,
-                incumbent_score,
+                status="rejected",
+                reason="workspace_security_error",
+                incumbent_hash=incumbent_hash,
+                incumbent_score=incumbent_score,
                 calls_made=calls_made,
-                decision_action=decision.action,
+                agent_summary=agent_summary,
             )
 
-        # 5. Evaluate challenger against incumbent via evaluation.py / runner.py.
-        paired = self.evaluator.evaluate_pair(incumbent_source, materialized.source)
+        # 4. Evaluate candidate deterministically against incumbent via evaluation.py / runner.py.
+        paired = self.evaluator.evaluate_pair(incumbent_source, verified.source)
         return self._commit_evaluation(
             incumbent_hash=incumbent_hash,
             incumbent_score=incumbent_score,
-            decision=decision,
-            proposal=proposal,
-            patch=patch,
+            family_id=family_id,
+            agent_summary=agent_summary,
             candidate_dir=candidate_dir,
-            candidate_source=materialized.source,
-            workspace_hash=materialized.workspace_hash,
+            candidate_source=verified.source,
+            workspace_hash=verified.workspace_hash,
             paired=paired,
             calls_made=calls_made,
         )
@@ -866,9 +722,8 @@ class CampaignWorkflow:
         *,
         incumbent_hash: str,
         incumbent_score: float | int | None,
-        decision: StrategistDecision,
-        proposal: DesignerProposal | None,
-        patch: ImplementerPatch,
+        family_id: str,
+        agent_summary: str,
         candidate_dir: Path,
         candidate_source: CandidateSource,
         workspace_hash: str,
@@ -885,10 +740,7 @@ class CampaignWorkflow:
         eval_attempt_id = uuid4().hex
         now = self.store.now()
         input_data = {
-            "hypothesis": decision.hypothesis,
-            "action": decision.action,
-            "approach": proposal.approach_name if proposal is not None else None,
-            "patch_summary": patch.summary,
+            "hypothesis": agent_summary[:512],
             "workspace_hash": workspace_hash,
             "candidate_hash": candidate_hash,
         }
@@ -898,7 +750,7 @@ class CampaignWorkflow:
             self.store.register_artifact(candidate_hash, len(candidate_source.contents))
             self.store.db.execute(
                 "UPDATE families SET established = 1 WHERE campaign_id = ? AND id = ?",
-                (self.campaign_id, decision.family_id),
+                (self.campaign_id, family_id),
             )
             self.store.db.execute(
                 "INSERT INTO candidates (campaign_id, hash, spec_hash, evaluation_hash, "
@@ -954,10 +806,10 @@ class CampaignWorkflow:
                 (
                     eval_job_id,
                     self.campaign_id,
-                    str(self.implementer_role),
+                    str(self.agent_role),
                     incumbent_hash,
                     digest({"job_id": eval_job_id, "input": input_data}),
-                    decision.family_id,
+                    family_id,
                     json_text(input_data),
                     "completed" if valid else "failed",
                     reason,
@@ -1000,7 +852,7 @@ class CampaignWorkflow:
                 candidate_hash=candidate_hash,
                 candidate_score=challenger_score,
                 calls_made=calls_made,
-                decision_action=decision.action,
+                agent_summary=agent_summary,
             )
         return StepOutcome(
             status="kept_incumbent",
@@ -1010,7 +862,7 @@ class CampaignWorkflow:
             candidate_hash=candidate_hash,
             candidate_score=challenger_score,
             calls_made=calls_made,
-            decision_action=decision.action,
+            agent_summary=agent_summary,
         )
 
     def run(self, *, max_steps: int = 20) -> list[StepOutcome]:

@@ -1,5 +1,6 @@
 """Call accounting for shared quota pools, owned by a single controller."""
 
+import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
@@ -9,7 +10,7 @@ from threading import RLock
 from types import MappingProxyType
 from typing import Protocol
 
-from ._wire import require_identifier, require_integer
+from ._wire import ContractError, load_json, require_identifier, require_integer
 from .clock import require_utc
 
 
@@ -55,10 +56,70 @@ _QUOTA_ROW = re.compile(
     r"(?P<remaining>[0-9]{1,6}) calls remaining; "
     r"resets at (?P<reset>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)"
 )
+_UTC_RESET = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|\+00:00)"
+)
+
+
+def _parse_json_pool(entry: object) -> PoolQuota | None:
+    if not isinstance(entry, dict):
+        return None
+    remaining = entry.get("remaining", entry.get("calls_remaining"))
+    reset_raw = entry.get("resets_at", entry.get("reset_at"))
+    if type(remaining) is not int or not isinstance(reset_raw, str):
+        return None
+    if _UTC_RESET.fullmatch(reset_raw) is None:
+        return None
+    try:
+        return PoolQuota(remaining, datetime.fromisoformat(reset_raw))
+    except ValueError:
+        return None
+
+
+def _parse_usage_json(output: str, observed_at: datetime) -> UsageSnapshot:
+    try:
+        data = load_json(output)
+    except (ContractError, ValueError, json.JSONDecodeError):
+        return UsageSnapshot(observed_at, {}, output)
+    if not isinstance(data, dict):
+        return UsageSnapshot(observed_at, {}, output)
+    raw_pools = data.get("pools", data.get("quotas"))
+    if raw_pools is None:
+        return UsageSnapshot(observed_at, {}, output)
+    quotas: dict[str, PoolQuota] = {}
+    if isinstance(raw_pools, dict):
+        for pool, entry in raw_pools.items():
+            quota = _parse_json_pool(entry)
+            if quota is None or pool in quotas:
+                return UsageSnapshot(observed_at, {}, output)
+            try:
+                require_identifier(pool, "pool")
+            except ContractError:
+                return UsageSnapshot(observed_at, {}, output)
+            quotas[pool] = quota
+    elif isinstance(raw_pools, list):
+        for entry in raw_pools:
+            if not isinstance(entry, dict):
+                return UsageSnapshot(observed_at, {}, output)
+            pool = entry.get("pool", entry.get("name", entry.get("id")))
+            quota = _parse_json_pool(entry)
+            if not isinstance(pool, str) or quota is None or pool in quotas:
+                return UsageSnapshot(observed_at, {}, output)
+            try:
+                require_identifier(pool, "pool")
+            except ContractError:
+                return UsageSnapshot(observed_at, {}, output)
+            quotas[pool] = quota
+    else:
+        return UsageSnapshot(observed_at, {}, output)
+    return UsageSnapshot(observed_at, quotas, output)
 
 
 def parse_usage(output: str, observed_at: datetime) -> UsageSnapshot:
-    """Parse only the tested absolute-reset, integer-call format."""
+    """Parse `agy usage --json` or the legacy absolute-reset text format fail-closed."""
+    stripped = output.strip()
+    if stripped.startswith(("{", "[")):
+        return _parse_usage_json(stripped, observed_at)
     quotas = {}
     for line in output.splitlines():
         if line in {"", "Quota pools:", "Account: [redacted]"}:

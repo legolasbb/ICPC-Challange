@@ -1,6 +1,7 @@
-"""Scriptable offline fake Antigravity CLI executable for tests, verify, and demo.
+"""Scriptable offline fake `agy` v1.5.25 CLI executable for workflow tests, verify, and demo.
 
-Never authenticates, never touches live credentials, and never accesses the network.
+Simulates an unmodified `agy` coding subagent editing files directly inside its isolated
+candidate working directory (`Path.cwd()`). Never authenticates or accesses the network.
 """
 
 import json
@@ -9,79 +10,64 @@ import sys
 from pathlib import Path
 from typing import Any
 
-FAKE_AGY_VERSION = "agy fake-workflow-1.0"
-DEFAULT_MODELS = ("fixture-neon", "fixture-carbon", "fixture-hydrogen")
-DEFAULT_USAGE_LINES = (
-    "Account: user@example.invalid",
-    "shared: 50 calls remaining; resets at 2050-01-01T04:00:00Z",
-    "hydrogen: 50 calls remaining; resets at 2050-01-01T04:00:00Z",
+FAKE_AGY_VERSION = "agy 1.5.25-fake"
+DEFAULT_MODELS = (
+    "  * fixture-neon     (default) Primary coding & planning model",
+    "  - fixture-carbon   Research & design model",
+    "  • fixture-hydrogen Fast coding model",
 )
+DEFAULT_USAGE: dict[str, Any] = {
+    "account": "user@example.invalid",
+    "pools": {
+        "shared": {"remaining": 50, "resets_at": "2050-01-01T04:00:00Z"},
+        "hydrogen": {"remaining": 50, "resets_at": "2050-01-01T04:00:00Z"},
+    },
+}
 
 
-def _load_script(workspace: Path) -> dict[str, Any]:
-    path = workspace / "fake_script.json"
+def _parse_fixture_dir(argv: list[str]) -> tuple[Path, list[str]]:
+    if len(argv) >= 2 and argv[0] == "--fixture-dir":
+        return Path(argv[1]), argv[2:]
+    return Path.cwd(), argv
+
+
+def _load_script(fixture_dir: Path) -> dict[str, Any]:
+    path = fixture_dir / "fake_script.json"
     if not path.is_file():
         return {}
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def _next_response(workspace: Path, script: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-    cursor_file = workspace / "fake_cursor.txt"
+def _next_step(fixture_dir: Path, script: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    cursor_file = fixture_dir / "fake_cursor.txt"
     index = int(cursor_file.read_text(encoding="utf-8").strip()) if cursor_file.is_file() else 0
     responses = script.get("responses", [])
     cursor_file.write_text(str(index + 1), encoding="utf-8")
     if not responses:
-        return index, {"summary": "READY"}
+        return index, {"summary": "No changes made."}
     entry = responses[index] if index < len(responses) else responses[-1]
     return index, entry
 
 
-def _extract_prompt_context(task: str) -> dict[str, Any]:
-    lines = task.splitlines()
-    if len(lines) < 2:
-        return {}
-    try:
-        data = json.loads(lines[-1])
-    except ValueError:
-        return {}
-    return data if isinstance(data, dict) else {}
-
-
-def _resolve_placeholders(value: Any, *, parent_hash: str, directive_ids: list[str]) -> Any:
-    if value == "$PARENT_HASH":
-        return parent_hash
-    if value == "$DIRECTIVE_IDS":
-        return directive_ids
-    if isinstance(value, dict):
-        return {
-            key: _resolve_placeholders(item, parent_hash=parent_hash, directive_ids=directive_ids)
-            for key, item in value.items()
-        }
-    if isinstance(value, list):
-        return [
-            _resolve_placeholders(item, parent_hash=parent_hash, directive_ids=directive_ids)
-            for item in value
-        ]
-    return value
-
-
-def _append_trace(workspace: Path, record: dict[str, Any]) -> None:
-    trace = workspace / "trace.jsonl"
+def _append_trace(fixture_dir: Path, record: dict[str, Any]) -> None:
+    trace = fixture_dir / "trace.jsonl"
     with trace.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record, sort_keys=True) + "\n")
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = list(sys.argv[1:] if argv is None else argv)
-    workspace = Path.cwd()
-    script = _load_script(workspace)
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    fixture_dir, args = _parse_fixture_dir(raw_args)
+    script = _load_script(fixture_dir)
     if not args:
         print("missing command", file=sys.stderr)
         return 2
 
     command = args[0]
     if command == "--print":
-        command = "/usage" if len(args) > 1 and args[1] == "/usage" else "inference"
+        command = "inference"
+    elif command == "usage":
+        command = "usage"
 
     api_credentials = any(
         name in os.environ
@@ -89,47 +75,59 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     if command == "--version":
-        _append_trace(workspace, {"command": "--version", "api_credentials": api_credentials})
+        _append_trace(fixture_dir, {"command": "--version", "api_credentials": api_credentials})
         print(script.get("version", FAKE_AGY_VERSION))
         return 0
 
     if command == "--help":
-        _append_trace(workspace, {"command": "--help", "api_credentials": api_credentials})
-        print("--print --model --output-format --mode --sandbox --print-timeout --json-schema")
+        _append_trace(fixture_dir, {"command": "--help", "api_credentials": api_credentials})
+        print(
+            "--print --model --output-format --mode --sandbox --print-timeout "
+            "--settings --effort --disable-slash-commands"
+        )
         return 0
 
     if command == "models":
-        _append_trace(workspace, {"command": "models", "api_credentials": api_credentials})
-        models = script.get("models", list(DEFAULT_MODELS))
+        _append_trace(fixture_dir, {"command": "models", "api_credentials": api_credentials})
         print("Available models:")
-        for model in models:
-            print(model)
+        print("  MODEL              DESCRIPTION")
+        print("  -----------------  ----------------------------")
+        for line in script.get("models", list(DEFAULT_MODELS)):
+            print(line)
         return 0
 
-    if command == "/usage":
-        _append_trace(workspace, {"command": "/usage", "api_credentials": api_credentials})
-        for line in script.get("usage_lines", list(DEFAULT_USAGE_LINES)):
-            print(line)
+    if command == "usage":
+        assert "--json" in args
+        _append_trace(fixture_dir, {"command": "usage", "api_credentials": api_credentials})
+        print(json.dumps(script.get("usage", DEFAULT_USAGE), sort_keys=True))
         return 0
 
     if command == "inference":
         prompt = args[1]
-        job = json.loads(prompt.split("\n")[-1])
         model = args[args.index("--model") + 1]
+        mode = args[args.index("--mode") + 1]
+        assert mode in {"accept-edits", "plan"}
         assert args[args.index("--output-format") + 1] == "json"
         assert "--sandbox" in args
-        assert "--mode=default" in args
+        assert "--settings" in args
+        assert "--disable-slash-commands" in args
+        assert "--mode=default" not in args
+        assert "--json-schema" not in args
         assert "--dangerously-skip-permissions" not in args
 
-        index, entry = _next_response(workspace, script)
+        effort = args[args.index("--effort") + 1] if "--effort" in args else None
+        index, entry = _next_step(fixture_dir, script)
+        workspace = Path.cwd()
         _append_trace(
-            workspace,
+            fixture_dir,
             {
                 "command": "inference",
                 "index": index,
-                "job_id": job["job_id"],
-                "role": job["role"],
                 "model": model,
+                "mode": mode,
+                "effort": effort,
+                "cwd": str(workspace),
+                "has_instructions": "operator_instructions" in prompt,
                 "api_credentials": api_credentials,
             },
         )
@@ -141,40 +139,29 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"status": "FAILED", "error": error}))
             return 42
 
-        context = _extract_prompt_context(job.get("task", ""))
-        directive_ids = [
-            item["id"]
-            for item in context.get("instructions", [])
-            if isinstance(item, dict) and item.get("priority") == "directive" and "id" in item
-        ]
-        summary_payload = _resolve_placeholders(
-            entry["summary"],
-            parent_hash=job["parent_hash"],
-            directive_ids=directive_ids,
-        )
-        summary_text = (
-            summary_payload
-            if isinstance(summary_payload, str)
-            else json.dumps(summary_payload, separators=(",", ":"), sort_keys=True)
-        )
-        result: dict[str, Any] = {
-            "version": 1,
-            "job_id": job["job_id"],
-            "parent_hash": job["parent_hash"],
-            "status": entry.get("status", "ready"),
-            "summary": summary_text,
-        }
-        artifact_paths = entry.get("artifact_paths")
-        if artifact_paths:
-            result["artifact_paths"] = artifact_paths
+        tool_calls: list[dict[str, str]] = []
+        if mode == "accept-edits":
+            for rel_path, content in entry.get("write_files", {}).items():
+                target = workspace / rel_path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+                tool_calls.append({"name": "edit_file", "path": rel_path, "status": "OK"})
+            symlink_spec = entry.get("create_symlink")
+            if isinstance(symlink_spec, dict):
+                link_path = workspace / symlink_spec["path"]
+                if link_path.exists() or link_path.is_symlink():
+                    link_path.unlink()
+                link_path.parent.mkdir(parents=True, exist_ok=True)
+                link_path.symlink_to(symlink_spec["target"])
+                tool_calls.append({"name": "shell", "status": "OK"})
 
         envelope = {
             "status": "SUCCESS",
-            "response": json.dumps(result, separators=(",", ":"), sort_keys=True),
+            "response": entry.get("summary", "Updated candidate workspace."),
             "conversation_id": f"fake:conv:{index}",
             "model": model,
-            "usage": {"input_tokens": 120, "output_tokens": 60},
-            "tool_calls": [],
+            "usage": {"input_tokens": 180, "output_tokens": 90},
+            "tool_calls": tool_calls,
         }
         print(json.dumps(envelope, separators=(",", ":"), sort_keys=True))
         return 0

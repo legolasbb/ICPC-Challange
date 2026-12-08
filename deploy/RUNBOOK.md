@@ -1,12 +1,12 @@
 # AWS EC2 `m7i-flex.large` Runbook
 
-Lean copy-paste instructions to verify and run `challenge-lab` on an AWS EC2 `m7i-flex.large` (`Linux x86_64`, Ubuntu 24.04 or Amazon Linux). Never copy private planning docs or secrets onto the host. Keep all competition submissions manual.
+Lean copy-paste instructions to verify and run `challenge-lab` on an AWS EC2 `m7i-flex.large` (`Linux x86_64`, Ubuntu 24.04 or Amazon Linux). `challenge-lab` delegates real coding tasks to the unmodified `agy` CLI (v1.5.25+) inside isolated candidate workspaces (`--sandbox --mode accept-edits` for coding, `--mode plan` for read-only planning), complying with Google Antigravity ToS Section 6. Never copy private planning docs or secrets onto the host, and keep all competition submissions manual.
 
 ---
 
 ## 1. Host & `agy` Preflight
 
-SSH into your EC2 instance and confirm tools and resources:
+SSH into your EC2 instance and confirm tools, resources, and `agy` CLI capabilities:
 
 ```sh
 uname -sm && nproc && free -h && df -h /
@@ -22,7 +22,14 @@ Confirm your user can talk to the local Docker daemon (re-login after `usermod -
 docker info --format '{{.OSType}}/{{.Architecture}} seccomp={{.SecurityOptions}}'
 ```
 
-Sign in to `agy` privately in your SSH session, ensure extra paid credits are disabled (`"useG1Credits": false` in your verified `AGY_SETTINGS` JSON file), and run the built-in preflight + single approved smoke check:
+Sign in to `agy` privately in your SSH session, verify available models and quota JSON, and confirm extra paid credits are disabled (`"useG1Credits": false` in your verified `AGY_SETTINGS` JSON file):
+
+```sh
+agy models
+agy usage --json
+```
+
+Run the built-in worker preflight and an optional single read-only (`--mode plan`) smoke check:
 
 ```sh
 # Replace paths/values with your installed agy binary, settings JSON, and discovered model ID
@@ -39,7 +46,7 @@ uv run --locked python -m challenge_lab.provider_worker preflight \
   --settings "$AGY_SETTINGS" \
   --verified-tool-policy
 
-# Optional single live call to confirm entitlement for a discovered model ID:
+# Optional single live call (--mode plan) to confirm entitlement for a discovered model ID:
 uv run --locked python -m challenge_lab.provider_worker live-smoke \
   --executable "$AGY_BIN" \
   --workspace "$WORKER_WORKSPACE" \
@@ -58,7 +65,7 @@ uv run --locked python -m challenge_lab.provider_worker live-smoke \
 git clone https://github.com/legolasbb/ICPC-Challange.git
 cd ICPC-Challange
 make setup
-make verify   # ruff check + format check + unit tests + E2E smoke (fake provider only)
+make verify   # ruff check + format check + unit tests + E2E smoke (fake agy only)
 make demo     # <1 min toy campaign: startup, directive, regression guard, promotion, export_best
 ```
 
@@ -162,7 +169,8 @@ Once the official problem statement, input format, validator, and scorer are pub
    - Compile/execute candidates inside `DockerRunner` (never on the host) and return `EvaluationResult` / `PairedEvaluation` with the official comparison rule.
 3. **Seed the baseline and campaign**:
    - Store the verified spec hash and frozen evaluation manifest hash in `Store.create_campaign(..., synthetic=False)`.
-   - Bootstrap a simple legal baseline via `CampaignWorkflow.bootstrap_baseline(...)`.
+   - Pass the problem summary and `entrypoint` (e.g., `solver.py` or `main.cpp`) into `CampaignWorkflow` and call `bootstrap_baseline(...)`.
+   - Each iteration copies the incumbent into a fresh isolated directory, invokes unmodified `agy --print <task> --sandbox --mode accept-edits --settings <settings> --disable-slash-commands`, verifies workspace safety & source hash, and scores deterministically in Docker.
 4. **Run supervised first, then autonomous**:
    - Start with `--campaign <official-id>` in `paused` mode, verify `status` and `provider_budget` limits (`update_limits`), run one cycle in `supervised` mode, confirm candidate promotion and budget accounting, then switch to `autonomous` (`set-mode autonomous`).
    - Use `export` (`export_best`) to extract the winning `source` + `manifest.json` and submit manually on Codeforces.
