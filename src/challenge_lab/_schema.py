@@ -139,4 +139,17 @@ MIGRATIONS = (
           AND attempts.finished_at IS NOT NULL AND attempts.usage_status != 'not_launched'
     );
     """,
+    """
+    -- Migration 2 handled launch_gate_changed. These legacy outcomes also preceded launch.
+    UPDATE attempts SET usage_status = 'not_launched'
+    WHERE usage_status = 'local' AND exit_class IN ('shutdown_before_launch', 'launch_failed')
+      AND finished_at IS NOT NULL;
+
+    UPDATE families SET established = 0
+    WHERE established = 1 AND NOT EXISTS (
+        SELECT 1 FROM jobs JOIN attempts ON attempts.job_id = jobs.id
+        WHERE jobs.campaign_id = families.campaign_id AND jobs.family_id = families.id
+          AND attempts.finished_at IS NOT NULL AND attempts.usage_status != 'not_launched'
+    );
+    """,
 )

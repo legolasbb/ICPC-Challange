@@ -290,32 +290,53 @@ class ControllerTests(unittest.TestCase):
                 self.assertIsNone(self.scheduler.running)
         self.assertEqual(self.scheduler.usage("toy")["reserved_wall_seconds"], 0)
 
-    def test_upgrade_clears_family_establishment_from_legacy_launch_gate_failure(self):
-        established = self.enqueue("prior launch", family="other", parameters={"score": 2})
-        failed = self.enqueue("legacy claim with changed launch gate", priority=10)
+    def test_upgrade_from_v1_clears_family_establishment_from_legacy_nonstarts(self):
+        self.check_upgrade_for_legacy_nonstarts(1)
+
+    def test_upgrade_from_v2_clears_family_establishment_from_legacy_nonstarts(self):
+        self.check_upgrade_for_legacy_nonstarts(2)
+
+    def check_upgrade_for_legacy_nonstarts(self, schema_version):
+        established = self.enqueue(
+            "prior launch", family="other", timeout_seconds=2, parameters={"score": 2}
+        )
         self.apply("set_mode", {"mode": "autonomous"})
         self.wait_until(lambda: self.job(established)["state"] == "completed")
-        self.assertEqual(self.scheduler._claim()["job_id"], failed)
-        # Model the terminal records left by the version that established families on claim.
+        legacy_attempts = {}
+        for family, exit_class, state, reason in (
+            ("parameters", "launch_gate_changed", "failed", "launch_gate_changed"),
+            ("parameters", "shutdown_before_launch", "cancelled", "cancelled"),
+            ("parameters", "launch_failed", "failed", "launch_failed"),
+            ("other", "launch_failed", "failed", "launch_failed"),
+        ):
+            job_id = self.enqueue(f"{family} {exit_class}", family=family, timeout_seconds=7)
+            self.assertEqual(self.scheduler._claim()["job_id"], job_id)
+            legacy_attempts[job_id] = (family, exit_class)
+            # The original controller established families even when launch never happened.
+            already_repaired = schema_version == 2 and exit_class == "launch_gate_changed"
+            usage_status = "not_launched" if already_repaired else "local"
+            with self.store.write():
+                self.store.db.execute(
+                    "UPDATE jobs SET state = ?, reason = ?, lease_expiry = NULL WHERE id = ?",
+                    (state, reason, job_id),
+                )
+                self.store.db.execute(
+                    "UPDATE attempts SET finished_at = ?, exit_class = ?, usage_status = ? "
+                    "WHERE job_id = ?",
+                    (self.store.now(), exit_class, usage_status, job_id),
+                )
         with self.store.write():
-            self.store.db.execute("PRAGMA user_version = 1")
+            self.store.db.execute(f"PRAGMA user_version = {schema_version}")
             self.store.db.execute("UPDATE families SET established = 1 WHERE id = 'parameters'")
-            self.store.db.execute(
-                "UPDATE jobs SET state = 'failed', reason = 'launch_gate_changed', "
-                "lease_expiry = NULL WHERE id = ?",
-                (failed,),
-            )
-            self.store.db.execute(
-                "UPDATE attempts SET finished_at = ?, exit_class = 'launch_gate_changed' "
-                "WHERE job_id = ?",
-                (self.store.now(), failed),
-            )
         self.reopen()
-        self.assertEqual(self.scheduler.usage("toy")["trials"], 1)
-        self.assertEqual(
-            self.store.row("SELECT usage_status FROM attempts WHERE job_id = ?", failed)[0],
-            "not_launched",
-        )
+        for job_id, (family, exit_class) in legacy_attempts.items():
+            with self.subTest(family=family, exit_class=exit_class):
+                self.assertEqual(
+                    self.store.row("SELECT usage_status FROM attempts WHERE job_id = ?", job_id)[0],
+                    "not_launched",
+                )
+        usage = self.scheduler.usage("toy")
+        self.assertEqual((usage["trials"], usage["reserved_wall_seconds"]), (1, 2))
         self.apply("set_mode", {"mode": "supervised"})
         parent = self.store.campaign("toy")["incumbent"]
         followup = self.enqueue("unapproved work from unused family", parent=parent, priority=90)
