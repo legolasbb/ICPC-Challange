@@ -8,7 +8,10 @@ import json
 import os
 import sys
 from pathlib import Path
+from time import sleep
 from typing import Any
+
+from .artifacts import atomic_file
 
 FAKE_AGY_VERSION = "agy 1.5.25-fake"
 DEFAULT_MODELS = (
@@ -42,7 +45,7 @@ def _next_step(fixture_dir: Path, script: dict[str, Any]) -> tuple[int, dict[str
     cursor_file = fixture_dir / "fake_cursor.txt"
     index = int(cursor_file.read_text(encoding="utf-8").strip()) if cursor_file.is_file() else 0
     responses = script.get("responses", [])
-    cursor_file.write_text(str(index + 1), encoding="utf-8")
+    atomic_file(cursor_file, str(index + 1).encode())
     if not responses:
         return index, {"summary": "No changes made."}
     entry = responses[index] if index < len(responses) else responses[-1]
@@ -131,6 +134,8 @@ def main(argv: list[str] | None = None) -> int:
                 "api_credentials": api_credentials,
             },
         )
+        if delay := entry.get("delay_seconds", 0):
+            sleep(delay)
 
         if entry.get("kind") == "error":
             error: dict[str, Any] = {"code": entry["code"]}

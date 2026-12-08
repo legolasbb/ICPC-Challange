@@ -8,9 +8,9 @@ import signal
 import socket
 import stat
 import struct
-from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from ._wire import (
@@ -29,8 +29,11 @@ from .clock import SystemClock
 from .contracts import _read_time
 from .control import Command, ControlError, utc_text
 from .read_model import COLLECTIONS, MAX_PAGE_SIZE, export_chunk, page, snapshot
-from .scheduler import SYNTHETIC_KINDS, Scheduler
+from .scheduler import BLOCK_RECOVERY, SYNTHETIC_KINDS, Scheduler
 from .store import Store
+
+if TYPE_CHECKING:
+    from .offline_workflow import OfflineWorkflow
 
 TRANSPORT_TIMEOUT = 5
 MAX_CLIENTS = 32
@@ -62,14 +65,14 @@ class Endpoint:
         *,
         dashboard_uid: int | None = None,
         socket_gid: int | None = None,
-        on_tick: Callable[[], None] | None = None,
+        workflow: "OfflineWorkflow | None" = None,
     ):
         self.store = store
         self.scheduler = Scheduler(store)
         self.path = path
         self.dashboard_uid = dashboard_uid
         self.socket_gid = socket_gid
-        self.on_tick = on_tick
+        self.workflow = workflow
         self.clients: set[asyncio.Task] = set()
         self.ident = os.geteuid()
         if (dashboard_uid is None) != (socket_gid is None) or (
@@ -135,7 +138,12 @@ class Endpoint:
         common.add("campaign_id")
         if operation == "snapshot":
             check_fields(fields, common)
-            return snapshot(self.store, self.scheduler, campaign)
+            result = snapshot(self.store, self.scheduler, campaign)
+            if result["blocking_reason"] is None and self.workflow is not None:
+                block = self.workflow.block(campaign)
+                result["blocking_reason"] = block
+                result["recovery_action"] = BLOCK_RECOVERY.get(block)
+            return result
         if operation in ("events", "page"):
             collection = "history"
             if operation == "page":
@@ -250,6 +258,27 @@ class Endpoint:
                 raise ControlError("socket_in_use", "another process listens on this socket")
         self.path.unlink()
 
+    async def _serve_ticks(self, stop: asyncio.Event) -> None:
+        workflow_task: asyncio.Task[None] | None = None
+        try:
+            while not stop.is_set():
+                if workflow_task is not None and workflow_task.done():
+                    workflow_task.result()
+                    workflow_task = None
+                owned_job = self.workflow.active_provider_job if self.workflow is not None else None
+                self.scheduler.tick(active_provider_job=owned_job)
+                if self.workflow is not None and workflow_task is None:
+                    workflow_task = asyncio.create_task(self.workflow.tick_async(stop.is_set))
+                try:
+                    await asyncio.wait_for(stop.wait(), timeout=0.05)
+                except TimeoutError:
+                    pass
+        finally:
+            stop.set()
+            if workflow_task is not None:
+                # Settle the bounded subprocess before releasing the SQLite supervisor lock.
+                await workflow_task
+
     async def serve(self, stop: asyncio.Event | None = None) -> None:
         owned_stop = stop is None
         stop = asyncio.Event() if stop is None else stop
@@ -280,14 +309,7 @@ class Endpoint:
                     loop.add_signal_handler(sig, stop.set)
             try:
                 async with server:
-                    while not stop.is_set():
-                        self.scheduler.tick()
-                        if self.on_tick is not None and not self.scheduler.stopping:
-                            self.on_tick()
-                        try:
-                            await asyncio.wait_for(stop.wait(), timeout=0.05)
-                        except TimeoutError:
-                            pass
+                    await self._serve_ticks(stop)
             finally:
                 clients = tuple(self.clients)
                 for client in clients:

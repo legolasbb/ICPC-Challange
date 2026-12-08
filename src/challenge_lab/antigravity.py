@@ -1,5 +1,6 @@
 """Account-bound Antigravity CLI (v1.5.25) adapter with ToS-compliant subagent delegation."""
 
+import asyncio
 import json
 import math
 import os
@@ -11,6 +12,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from threading import Lock
@@ -417,15 +419,29 @@ class AntigravityProvider:
 
     def refresh_usage(self) -> UsageSnapshot:
         with self._dispatch:
-            if self._mode() not in _PROVIDER_MODES:
-                raise PreflightError("the current campaign mode blocks provider observations")
-            if self._budget.state.pending is not None:
-                raise PreflightError("reconcile the current request before observing quota")
-            if self._budget.state.auth_required:
-                raise PreflightError("verify authentication before observing quota")
+            self._check_usage()
             snapshot = self._worker._usage()
             self._budget.observe(snapshot)
             return snapshot
+
+    async def refresh_usage_async(self) -> UsageSnapshot:
+        if not self._dispatch.acquire(blocking=False):
+            raise PreflightError("the provider already has an active request")
+        try:
+            self._check_usage()
+            snapshot = await asyncio.to_thread(self._worker._usage)
+            self._budget.observe(snapshot)
+            return snapshot
+        finally:
+            self._dispatch.release()
+
+    def _check_usage(self) -> None:
+        if self._mode() not in _PROVIDER_MODES:
+            raise PreflightError("the current campaign mode blocks provider observations")
+        if self._budget.state.pending is not None:
+            raise PreflightError("reconcile the current request before observing quota")
+        if self._budget.state.auth_required:
+            raise PreflightError("verify authentication before observing quota")
 
     def run(self, job: JobPacket) -> JobResult:
         return self.run_attempt(job).result
@@ -439,21 +455,43 @@ class AntigravityProvider:
         agent_mode: AgentMode | None = None,
     ) -> Attempt:
         with self._dispatch:
-            return self._run_attempt(
+            run = self._prepare_attempt(
                 job,
                 reserve_approved=reserve_approved,
                 workspace=workspace,
                 agent_mode=agent_mode,
             )
+            return run if isinstance(run, Attempt) else self._finish_attempt(job, run())
 
-    def _run_attempt(
+    async def run_attempt_async(
+        self,
+        job: JobPacket,
+        *,
+        workspace: Path,
+        agent_mode: AgentMode,
+    ) -> Attempt:
+        if not self._dispatch.acquire(blocking=False):
+            raise RuntimeError("the provider already has an active request")
+        try:
+            run = self._prepare_attempt(
+                job, reserve_approved=False, workspace=workspace, agent_mode=agent_mode
+            )
+            if isinstance(run, Attempt):
+                return run
+            # Mode, quota, and audit callbacks stay on the controller thread.
+            attempt = await asyncio.to_thread(run)
+            return self._finish_attempt(job, attempt)
+        finally:
+            self._dispatch.release()
+
+    def _prepare_attempt(
         self,
         job: JobPacket,
         *,
         reserve_approved: bool,
         workspace: Path | None,
         agent_mode: AgentMode | None,
-    ) -> Attempt:
+    ) -> Attempt | Callable[[], Attempt]:
         if self._mode() not in _PROVIDER_MODES:
             return _blocked(job, Status.MODE_BLOCKED)
         now = self._clock.now()
@@ -473,9 +511,12 @@ class AntigravityProvider:
             return _blocked(job, error.reason, binding)
 
         if self._mode() not in _PROVIDER_MODES:
-            attempt = _blocked(job, Status.MODE_BLOCKED, binding)
-        else:
-            attempt = self._worker._infer(job, binding, workspace=workspace, agent_mode=agent_mode)
+            return self._finish_attempt(job, _blocked(job, Status.MODE_BLOCKED, binding))
+        return partial(
+            self._worker._infer, job, binding, workspace=workspace, agent_mode=agent_mode
+        )
+
+    def _finish_attempt(self, job: JobPacket, attempt: Attempt) -> Attempt:
         self._record_attempt(attempt)
         if attempt.exit_code is None and not attempt.reconciliation_required:
             self._budget.abort(job.job_id)

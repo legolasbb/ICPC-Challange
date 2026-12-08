@@ -1,5 +1,6 @@
 """Lean Option-1 campaign loop: Neon (plan) -> optional Carbon (plan) -> Implementer (edits)."""
 
+import asyncio
 import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -10,10 +11,16 @@ from typing import Protocol
 from uuid import uuid4
 
 from ._wire import dump_json
-from .actions import MAINTENANCE_FAMILY, apply_pending
-from .antigravity import AgentMode, AntigravityProvider, Attempt, Status
+from .actions import (
+    MAINTENANCE_FAMILY,
+    WORKFLOW_PROPOSAL_KIND,
+    add_job,
+    apply_pending,
+    set_job_cancelled,
+)
+from .antigravity import AgentMode, AntigravityProvider, Attempt, PreflightError, Status
 from .clock import Clock
-from .contracts import CampaignMode, JobPacket, Role
+from .contracts import CampaignMode, JobPacket, Role, _read_time
 from .evaluation import (
     CaseResult,
     CaseStatus,
@@ -36,7 +43,7 @@ from .prompts import (
 )
 from .provider_budget import BudgetReason, ProviderBudget
 from .runner import CandidateSource, DockerRunner, Execution, RunStatus
-from .store import Store, digest, json_text
+from .store import Row, Store, digest, json_text
 from .toy import ToyInstance
 from .workspace import (
     WorkspaceSecurityError,
@@ -269,6 +276,12 @@ class StepOutcome:
     agent_summary: str | None = None
 
 
+class _DispatchBlocked(Exception):
+    def __init__(self, status: str, reason: str) -> None:
+        self.status = status
+        self.reason = reason
+
+
 class CampaignWorkflow:
     """Orchestrate Neon (plan), optional Carbon (plan), and Implementer (accept-edits)."""
 
@@ -289,6 +302,7 @@ class CampaignWorkflow:
         step_timeout_seconds: int = 120,
         budget: ProviderBudget | None = None,
         clock: Clock | None = None,
+        observe_usage: bool = False,
     ) -> None:
         self.store = store
         self.campaign_id = campaign_id
@@ -304,7 +318,16 @@ class CampaignWorkflow:
         self.step_timeout_seconds = step_timeout_seconds
         self.budget = budget
         self.clock = clock if clock is not None else store.clock
-        self.stalled_trials = 0
+        self.observe_usage = observe_usage
+        self.active_provider_job: str | None = None
+        self.stalled_trials = self.store.row(
+            "SELECT count(*) AS stalls FROM events WHERE campaign_id = ? "
+            "AND action IN ('candidate_rejected', 'workspace_rejected') "
+            "AND sequence > coalesce((SELECT max(sequence) FROM events WHERE campaign_id = ? "
+            "AND action = 'candidate_promoted'), 0)",
+            campaign_id,
+            campaign_id,
+        )["stalls"]
 
     def bootstrap_baseline(self, source: CandidateSource) -> EvaluationResult:
         """Evaluate and persist the initial baseline candidate as the campaign incumbent."""
@@ -384,20 +407,9 @@ class CampaignWorkflow:
             return incumbent_hash, None
         return row["hash"], row["raw_score"]
 
-    def _usage(self) -> tuple[int, int]:
-        row = self.store.row(
-            "SELECT count(*) FILTER (WHERE jobs.kind IN ('local', 'restore', 'compare')) AS trials,"
-            " count(*) FILTER (WHERE jobs.kind IN ('provider', 'review')) AS calls"
-            " FROM attempts JOIN jobs ON jobs.id = attempts.job_id WHERE jobs.campaign_id = ?"
-            " AND attempts.usage_status != 'not_launched'",
-            self.campaign_id,
-        )
-        return (int(row["trials"]), int(row["calls"])) if row is not None else (0, 0)
-
     def _remaining_calls_hint(self, limits: Mapping[str, int], used_calls: int) -> int | None:
         candidates: list[int] = []
-        if limits["max_calls"] > 0:
-            candidates.append(max(0, limits["max_calls"] - limits["reserve_calls"] - used_calls))
+        candidates.append(max(0, limits["max_calls"] - limits["reserve_calls"] - used_calls))
         if self.budget is not None:
             pool_rem = [
                 pool.remaining
@@ -408,17 +420,12 @@ class CampaignWorkflow:
                 candidates.append(min(pool_rem))
         return min(candidates) if candidates else None
 
-    def _select_family(self) -> str | None:
+    def _select_family(self) -> Row | None:
         rows = self.store.db.execute(
-            "SELECT id FROM families WHERE campaign_id = ? AND enabled = 1 AND id != ? ORDER BY id",
+            "SELECT * FROM families WHERE campaign_id = ? AND enabled = 1 AND id != ? ORDER BY id",
             (self.campaign_id, MAINTENANCE_FAMILY),
         ).fetchall()
-        enabled = [row["id"] for row in rows]
-        if not enabled:
-            return None
-        if self.family_id is not None:
-            return self.family_id if self.family_id in enabled else None
-        return enabled[0]
+        return next((row for row in rows if self.family_id in (None, row["id"])), None)
 
     def _active_instructions(self) -> list[dict[str, object]]:
         rows = self.store.db.execute(
@@ -465,65 +472,155 @@ class CampaignWorkflow:
                     (self.campaign_id, inst_id),
                 )
 
-    def _record_provider_attempt(
-        self,
-        *,
-        packet: JobPacket,
-        family_id: str,
-        evaluation_hash: str,
-        attempt: Attempt,
-        workspace_name: str,
-    ) -> None:
-        now = self.store.now()
-        succeeded = attempt.status is Status.SUCCESS
-        launched = attempt.exit_code is not None or attempt.reconciliation_required
-        input_data = {"hypothesis": attempt.result.summary[:256], "role": str(packet.role)}
-        input_hash = digest({"job_id": packet.job_id, "input": input_data})
-        attempt_id = uuid4().hex
+    def _new_family_proposal(
+        self, campaign: Row, family: Row, instructions: list[dict[str, object]]
+    ) -> str | None:
+        if campaign["mode"] != CampaignMode.SUPERVISED or family["established"]:
+            return None
+
+        inputs = {
+            "hypothesis": "Run one candidate trial in a new family.",
+            "spec_hash": campaign["spec_hash"],
+            "evaluation_hash": campaign["evaluation_hash"],
+            "config_hash": campaign["config_hash"],
+            "entrypoint": self.entrypoint,
+            "allowed_paths": self.allowed_paths,
+            "problem_hash": digest(self.problem_summary),
+            "instructions_hash": digest(
+                [{k: v for k, v in item.items() if k != "state"} for item in instructions]
+            ),
+        }
+        proposal_input = json_text(inputs)
         with self.store.write():
+            proposals = self.store.db.execute(
+                "SELECT jobs.*, approvals.state AS approval_state FROM jobs "
+                "JOIN approvals ON jobs.id = approvals.job_id "
+                "WHERE jobs.campaign_id = ? AND jobs.kind = ? AND jobs.family_id = ? "
+                "ORDER BY jobs.sequence DESC",
+                (self.campaign_id, WORKFLOW_PROPOSAL_KIND, family["id"]),
+            ).fetchall()
+            matching = []
+            for proposal in proposals:
+                if (
+                    proposal["parent_hash"] == campaign["incumbent"]
+                    and proposal["input"] == proposal_input
+                ):
+                    matching.append(proposal)
+                elif proposal["state"] == "queued":
+                    set_job_cancelled(self.store, proposal, reason="approval_scope_changed")
+            latest = matching[0] if matching else None
+            if (
+                latest is None
+                or latest["approval_state"] == "consumed"
+                or (
+                    latest["approval_state"] == "cancelled"
+                    and latest["reason"] == "approval_scope_changed"
+                )
+            ):
+                # The previous equivalent job remains as an audit record. Link its replacement
+                # so the job and approval hash identify a distinct authorization.
+                add_job(
+                    self.store,
+                    campaign,
+                    kind=WORKFLOW_PROPOSAL_KIND,
+                    role=self.agent_role,
+                    family=family["id"],
+                    parent_hash=campaign["incumbent"],
+                    parent_job_id=latest["id"] if latest is not None else None,
+                    input_data=inputs,
+                    attempt_limit=1,
+                    max_calls=3,
+                )
+        if latest is not None and latest["state"] == "queued":
+            if latest["approval_state"] == "approved":
+                return latest["id"]
+        elif latest is not None and (
+            latest["approval_state"] == "rejected" or latest["reason"] == "cancelled"
+        ):
+            raise _DispatchBlocked("blocked", "proposal_" + latest["approval_state"])
+        raise _DispatchBlocked("blocked", "approval_required")
+
+    def _step_gate(
+        self,
+        campaign: Row,
+        limits: dict[str, int],
+        usage: Row,
+        should_stop: Callable[[], bool],
+        *,
+        provider: bool = True,
+    ) -> int:
+        if should_stop():
+            raise _DispatchBlocked("stopped", "controller_stopping")
+        if campaign["mode"] == CampaignMode.PAUSED:
+            raise _DispatchBlocked("paused", "paused")
+        if campaign["draining"]:
+            raise _DispatchBlocked("stopped", "draining")
+        if campaign["deadline"] <= self.store.now():
+            raise _DispatchBlocked("stopped", "campaign_deadline")
+        if campaign["mode"] in (CampaignMode.BENCHMARK_ONLY, CampaignMode.MANUAL):
+            reason = "manual_mode" if campaign["mode"] == CampaignMode.MANUAL else "benchmark_only"
+            raise _DispatchBlocked("blocked", reason)
+        active = self.store.row("SELECT state FROM jobs WHERE state IN ('running', 'reconciling')")
+        if active is not None:
+            reason = "reconciliation_required" if active["state"] == "reconciling" else "job_active"
+            raise _DispatchBlocked("blocked", reason)
+        if usage["trials"] >= limits["max_trials"]:
+            raise _DispatchBlocked("stopped", "trial_budget_exhausted")
+        if provider and usage["calls"] >= limits["max_calls"] - limits["reserve_calls"]:
+            raise _DispatchBlocked("stopped", "call_budget_exhausted")
+        timeout = min(self.step_timeout_seconds, limits["job_timeout_seconds"])
+        if usage["reserved_wall_seconds"] + timeout > limits["max_wall_seconds"]:
+            raise _DispatchBlocked("stopped", "time_budget_exhausted")
+        return timeout
+
+    def _check_trial_scope(self, original: Row, current: Row, family_id: str) -> Row:
+        if any(
+            current[key] != original[key]
+            for key in ("incumbent", "spec_hash", "evaluation_hash", "config_hash")
+        ):
+            raise _DispatchBlocked("blocked", "approval_scope_changed")
+        family = self.store.row(
+            "SELECT enabled, established FROM families WHERE campaign_id = ? AND id = ?",
+            self.campaign_id,
+            family_id,
+        )
+        if not family["enabled"]:
+            raise _DispatchBlocked("blocked", "family_disabled")
+        return family
+
+    def _record_provider_result(self, packet: JobPacket, attempt: Attempt) -> bool:
+        now = self.store.now()
+        usage = "provider" if self._charged(attempt) else "not_launched"
+        with self.store.write():
+            job = self.store.row("SELECT cancel_requested FROM jobs WHERE id = ?", packet.job_id)
+            cancelled = bool(job["cancel_requested"] and not attempt.reconciliation_required)
+            reason = "cancelled" if cancelled else attempt.status.value
+            if attempt.reconciliation_required:
+                state = "reconciling"
+            elif cancelled:
+                state = "cancelled"
+            else:
+                state = "completed" if attempt.status is Status.SUCCESS else "failed"
             self.store.db.execute(
-                "INSERT INTO jobs(id, campaign_id, role, parent_job_id, parent_hash, input_hash, "
-                "priority, kind, family_id, input, state, reason, attempt_limit, attempt_number, "
-                "created_at) VALUES (?, ?, ?, NULL, ?, ?, 50, 'provider', ?, ?, ?, ?, 1, 1, ?)",
-                (
-                    packet.job_id,
-                    self.campaign_id,
-                    str(packet.role),
-                    packet.parent_hash,
-                    input_hash,
-                    family_id,
-                    json_text(input_data),
-                    "completed" if succeeded else "failed",
-                    attempt.status.value,
-                    now,
-                ),
+                "UPDATE jobs SET state = ?, reason = ?, lease_expiry = NULL WHERE id = ?",
+                (state, reason, packet.job_id),
             )
             self.store.db.execute(
-                "INSERT INTO attempts(id, job_id, number, workspace, started_at, finished_at, "
-                "exit_class, usage_status, output_hash, evaluation_hash, model_id, "
-                "reserved_wall_seconds, timeout_seconds, output_limit) "
-                "VALUES (?, ?, 1, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)",
-                (
-                    attempt_id,
-                    packet.job_id,
-                    workspace_name,
-                    now,
-                    now,
-                    attempt.status.value,
-                    "provider" if launched else "not_launched",
-                    evaluation_hash,
-                    attempt.model,
-                    self.step_timeout_seconds,
-                    self.step_timeout_seconds,
-                    65536,
-                ),
+                "UPDATE attempts SET finished_at = ?, exit_class = ?, usage_status = ?, "
+                "model_id = ? WHERE job_id = ?",
+                (now, attempt.status.value, usage, attempt.model, packet.job_id),
             )
             self.store.event(
                 self.campaign_id,
-                "provider_call_completed" if succeeded else "provider_call_blocked",
-                reason=attempt.status.value,
+                "provider_call_completed" if state == "completed" else "provider_call_blocked",
+                reason=reason,
                 job_id=packet.job_id,
             )
+        return cancelled
+
+    @staticmethod
+    def _charged(attempt: Attempt) -> bool:
+        return attempt.exit_code is not None or attempt.reconciliation_required
 
     def _handle_provider_failure(
         self,
@@ -601,79 +698,192 @@ class CampaignWorkflow:
             calls_made=calls_made,
         )
 
-    def _run_role(
+    async def _run_role(
         self,
         *,
         role: Role,
         agent_mode: AgentMode,
-        parent_hash: str,
-        spec_hash: str,
-        evaluation_hash: str,
+        campaign: Row,
         family_id: str,
+        approval_id: str | None,
         task: str,
         workspace: Path,
+        should_stop: Callable[[], bool],
+        background: bool,
     ) -> tuple[JobPacket, Attempt]:
-        packet = JobPacket(
-            job_id=f"wf:{role.value}:{uuid4().hex[:12]}",
-            campaign_id=self.campaign_id,
-            role=role,
-            parent_hash=parent_hash,
-            spec_hash=spec_hash,
-            task=task,
-            deadline=self.clock.now() + timedelta(seconds=self.step_timeout_seconds),
-            allowed_paths=self.allowed_paths,
-        )
-        attempt = self.provider.run_attempt(
-            packet,
-            workspace=workspace,
-            agent_mode=agent_mode,
-        )
-        self._record_provider_attempt(
-            packet=packet,
-            family_id=family_id,
-            evaluation_hash=evaluation_hash,
-            attempt=attempt,
-            workspace_name=workspace.name,
-        )
+        apply_pending(self.store)
+        with self.store.write():
+            current = self.store.campaign(self.campaign_id)
+            limits, _ = self.store.config(self.campaign_id)
+            usage = self.store.campaign_usage(self.campaign_id)
+            timeout = self._step_gate(current, limits, usage, should_stop)
+            family = self._check_trial_scope(campaign, current, family_id)
+            if current["mode"] == CampaignMode.SUPERVISED and not family["established"]:
+                proposal = self.store.row(
+                    "SELECT state FROM approvals WHERE campaign_id = ? AND id = ?",
+                    self.campaign_id,
+                    approval_id,
+                )
+                if proposal is None or proposal["state"] not in {"approved", "consumed"}:
+                    raise _DispatchBlocked("blocked", "approval_required")
+            if approval_id is not None:
+                consumed = self.store.db.execute(
+                    "UPDATE approvals SET state = 'consumed' WHERE id = ? AND state = 'approved'",
+                    (approval_id,),
+                )
+                if consumed.rowcount:
+                    self.store.db.execute(
+                        "UPDATE jobs SET state = 'completed', reason = 'approval_consumed' "
+                        "WHERE id = ?",
+                        (approval_id,),
+                    )
+                    self.store.event(self.campaign_id, "approval_consumed", job_id=approval_id)
+
+            packet = JobPacket(
+                job_id=f"wf:{role.value}:{uuid4().hex[:12]}",
+                campaign_id=self.campaign_id,
+                role=role,
+                parent_hash=current["incumbent"],
+                spec_hash=current["spec_hash"],
+                task=task,
+                deadline=min(
+                    _read_time(current["deadline"]),
+                    self.clock.now() + timedelta(seconds=timeout),
+                ),
+                allowed_paths=self.allowed_paths,
+            )
+            # Charge a potentially dispatched call before launching the subprocess.
+            # Recovery keeps the attempt charged and blocks dispatch if its result is unknown.
+            self.store.db.execute(
+                "INSERT INTO jobs(id, campaign_id, role, parent_job_id, parent_hash, input_hash, "
+                "priority, kind, family_id, input, state, lease_expiry, attempt_limit, "
+                "attempt_number, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, 50, 'provider', ?, ?, 'running', ?, 1, 1, ?)",
+                (
+                    packet.job_id,
+                    self.campaign_id,
+                    str(packet.role),
+                    approval_id,
+                    packet.parent_hash,
+                    digest(packet.job_id),
+                    family_id,
+                    json_text({"hypothesis": str(packet.role)}),
+                    packet.deadline.isoformat(),
+                    self.store.now(),
+                ),
+            )
+            self.store.db.execute(
+                "INSERT INTO attempts(id, job_id, number, workspace, started_at, usage_status, "
+                "evaluation_hash, reserved_wall_seconds, timeout_seconds, output_limit) "
+                "VALUES (?, ?, 1, ?, ?, 'provider', ?, ?, ?, ?)",
+                (
+                    packet.job_id,
+                    packet.job_id,
+                    workspace.name,
+                    self.store.now(),
+                    current["evaluation_hash"],
+                    timeout,
+                    timeout,
+                    limits["max_output_bytes"],
+                ),
+            )
+        self.active_provider_job = packet.job_id
+        try:
+            if background:
+                attempt = await self.provider.run_attempt_async(
+                    packet, workspace=workspace, agent_mode=agent_mode
+                )
+            else:
+                attempt = self.provider.run_attempt(
+                    packet, workspace=workspace, agent_mode=agent_mode
+                )
+            if self._record_provider_result(packet, attempt):
+                raise _DispatchBlocked("stopped", "cancelled")
+        finally:
+            self.active_provider_job = None
         return packet, attempt
+
+    async def _refresh_usage(self, *, background: bool) -> None:
+        if self.observe_usage and self.budget is not None and self.budget.state.usage is None:
+            try:
+                observation = (
+                    await self.provider.refresh_usage_async()
+                    if background
+                    else self.provider.refresh_usage()
+                )
+            except PreflightError:
+                # The provider will report the precise block without launching inference.
+                pass
+            else:
+                if observation.quotas:
+                    self.store.record_provider_observation(
+                        self.campaign_id,
+                        "available",
+                        source="workflow",
+                        observed_at=observation.observed_at,
+                    )
 
     def step(self) -> StepOutcome:
         """Execute one trial: seed workspace -> Neon/Carbon (plan) -> Implementer -> eval."""
+        return asyncio.run(self.step_async(lambda: False, background=False))
+
+    async def step_async(
+        self, should_stop: Callable[[], bool], *, background: bool = True
+    ) -> StepOutcome:
         apply_pending(self.store)
         self._expire_instructions()
         campaign = self.store.campaign(self.campaign_id)
         incumbent_hash, incumbent_score = self._incumbent_info(campaign["incumbent"])
-
-        mode = CampaignMode(campaign["mode"])
-        if mode is CampaignMode.PAUSED:
-            return StepOutcome("paused", "paused", incumbent_hash, incumbent_score)
-        if campaign["draining"]:
-            return StepOutcome("stopped", "draining", incumbent_hash, incumbent_score)
-        if campaign["deadline"] <= self.store.now():
-            return StepOutcome("stopped", "campaign_deadline", incumbent_hash, incumbent_score)
-        if mode is CampaignMode.BENCHMARK_ONLY:
-            return StepOutcome("blocked", "benchmark_only", incumbent_hash, incumbent_score)
-        if mode is CampaignMode.MANUAL:
-            return StepOutcome("blocked", "manual_mode", incumbent_hash, incumbent_score)
-        if incumbent_hash is None:
+        limits, _ = self.store.config(self.campaign_id)
+        usage = self.store.campaign_usage(self.campaign_id)
+        calls_used = usage["calls"]
+        try:
+            self._step_gate(campaign, limits, usage, should_stop)
+            if incumbent_hash is None:
+                raise _DispatchBlocked("blocked", "specification_unavailable")
+            family = self._select_family()
+            if family is None:
+                raise _DispatchBlocked("blocked", "family_disabled")
+            instructions = self._active_instructions()
+            approval_id = self._new_family_proposal(campaign, family, instructions)
+            await self._refresh_usage(background=background)
+            return await self._trial(
+                campaign,
+                family["id"],
+                approval_id,
+                incumbent_hash,
+                incumbent_score,
+                limits,
+                calls_used,
+                instructions,
+                should_stop=should_stop,
+                background=background,
+            )
+        except _DispatchBlocked as block:
             return StepOutcome(
-                "blocked", "specification_unavailable", incumbent_hash, incumbent_score
+                block.status,
+                block.reason,
+                incumbent_hash,
+                incumbent_score,
+                calls_made=self.store.campaign_usage(self.campaign_id)["calls"] - calls_used,
             )
 
-        limits, _ = self.store.config(self.campaign_id)
-        trials_used, calls_used = self._usage()
-        if trials_used >= limits["max_trials"]:
-            return StepOutcome("stopped", "trial_budget_exhausted", incumbent_hash, incumbent_score)
-        if limits["max_calls"] > 0 and calls_used >= limits["max_calls"] - limits["reserve_calls"]:
-            return StepOutcome("stopped", "call_budget_exhausted", incumbent_hash, incumbent_score)
-
-        family_id = self._select_family()
-        if family_id is None:
-            return StepOutcome("blocked", "family_disabled", incumbent_hash, incumbent_score)
-
+    async def _trial(
+        self,
+        campaign: Row,
+        family_id: str,
+        approval_id: str | None,
+        incumbent_hash: str,
+        incumbent_score: float | int | None,
+        limits: dict[str, int],
+        calls_used: int,
+        instructions: list[dict[str, object]],
+        *,
+        should_stop: Callable[[], bool],
+        background: bool,
+    ) -> StepOutcome:
         incumbent_bytes = self.store.artifacts.read(incumbent_hash)
         incumbent_source = CandidateSource(incumbent_bytes)
-        instructions = self._active_instructions()
         instruction_ids = [str(item["id"]) for item in instructions]
         recent_trials = self._recent_trials()
 
@@ -702,17 +912,18 @@ class CampaignWorkflow:
                 remaining_calls=self._remaining_calls_hint(limits, calls_used),
                 prompts_dir=self.prompts_dir,
             )
-            _, strat_attempt = self._run_role(
+            _, strat_attempt = await self._run_role(
                 role=Role.ORCHESTRATOR,
                 agent_mode=AgentMode.PLAN,
-                parent_hash=incumbent_hash,
-                spec_hash=campaign["spec_hash"],
-                evaluation_hash=campaign["evaluation_hash"],
-                family_id=MAINTENANCE_FAMILY,
+                campaign=campaign,
+                family_id=family_id,
+                approval_id=approval_id,
                 task=strat_prompt,
                 workspace=candidate_dir,
+                should_stop=should_stop,
+                background=background,
             )
-            calls_made += int(strat_attempt.exit_code is not None)
+            calls_made += int(self._charged(strat_attempt))
             if strat_attempt.status is not Status.SUCCESS:
                 return self._handle_provider_failure(
                     strat_attempt,
@@ -758,17 +969,18 @@ class CampaignWorkflow:
                 active_instructions=instructions,
                 prompts_dir=self.prompts_dir,
             )
-            _, design_attempt = self._run_role(
+            _, design_attempt = await self._run_role(
                 role=Role.RESEARCHER,
                 agent_mode=AgentMode.PLAN,
-                parent_hash=incumbent_hash,
-                spec_hash=campaign["spec_hash"],
-                evaluation_hash=campaign["evaluation_hash"],
+                campaign=campaign,
                 family_id=family_id,
+                approval_id=approval_id,
                 task=design_prompt,
                 workspace=candidate_dir,
+                should_stop=should_stop,
+                background=background,
             )
-            calls_made += int(design_attempt.exit_code is not None)
+            calls_made += int(self._charged(design_attempt))
             if design_attempt.status is not Status.SUCCESS:
                 return self._handle_provider_failure(
                     design_attempt,
@@ -801,17 +1013,18 @@ class CampaignWorkflow:
             design_proposal=design_proposal,
             prompts_dir=self.prompts_dir,
         )
-        packet, attempt = self._run_role(
+        packet, attempt = await self._run_role(
             role=coding_role,
             agent_mode=AgentMode.ACCEPT_EDITS,
-            parent_hash=incumbent_hash,
-            spec_hash=campaign["spec_hash"],
-            evaluation_hash=campaign["evaluation_hash"],
+            campaign=campaign,
             family_id=family_id,
+            approval_id=approval_id,
             task=task_prompt,
             workspace=candidate_dir,
+            should_stop=should_stop,
+            background=background,
         )
-        calls_made += int(attempt.exit_code is not None)
+        calls_made += int(self._charged(attempt))
         if attempt.status is not Status.SUCCESS:
             return self._handle_provider_failure(
                 attempt,
@@ -852,6 +1065,17 @@ class CampaignWorkflow:
             )
 
         # 6. Evaluate candidate deterministically against incumbent via evaluation.py / runner.py.
+        apply_pending(self.store)
+        current = self.store.campaign(self.campaign_id)
+        current_limits, _ = self.store.config(self.campaign_id)
+        timeout = self._step_gate(
+            current,
+            current_limits,
+            self.store.campaign_usage(self.campaign_id),
+            should_stop,
+            provider=False,
+        )
+        self._check_trial_scope(campaign, current, family_id)
         paired = self.evaluator.evaluate_pair(incumbent_source, verified.source)
         return self._commit_evaluation(
             incumbent_hash=incumbent_hash,
@@ -866,6 +1090,8 @@ class CampaignWorkflow:
             workspace_hash=verified.workspace_hash,
             paired=paired,
             calls_made=calls_made,
+            timeout=timeout,
+            output_limit=current_limits["max_output_bytes"],
         )
 
     def _commit_evaluation(
@@ -883,6 +1109,8 @@ class CampaignWorkflow:
         workspace_hash: str,
         paired: PairedEvaluation,
         calls_made: int,
+        timeout: int,
+        output_limit: int,
     ) -> StepOutcome:
         candidate_hash = self.store.artifacts.put(candidate_source.contents)
         challenger_score = paired.challenger.aggregate
@@ -904,10 +1132,11 @@ class CampaignWorkflow:
         with self.store.write():
             campaign = self.store.campaign(self.campaign_id)
             self.store.register_artifact(candidate_hash, len(candidate_source.contents))
-            self.store.db.execute(
-                "UPDATE families SET established = 1 WHERE campaign_id = ? AND id = ?",
-                (self.campaign_id, family_id),
-            )
+            if valid:
+                self.store.db.execute(
+                    "UPDATE families SET established = 1 WHERE campaign_id = ? AND id = ?",
+                    (self.campaign_id, family_id),
+                )
             self.store.db.execute(
                 "INSERT INTO candidates (campaign_id, hash, spec_hash, evaluation_hash, "
                 "raw_score, ranking, validated, approved, created_at) "
@@ -986,9 +1215,9 @@ class CampaignWorkflow:
                     reason,
                     candidate_hash,
                     campaign["evaluation_hash"],
-                    self.step_timeout_seconds,
-                    self.step_timeout_seconds,
-                    65536,
+                    timeout,
+                    timeout,
+                    output_limit,
                 ),
             )
             self.store.event(

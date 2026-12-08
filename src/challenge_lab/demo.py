@@ -3,81 +3,20 @@
 import argparse
 import asyncio
 import json
-import sys
 import tempfile
 import threading
 import time
-from datetime import timedelta
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
-from .antigravity import AntigravityProvider, AntigravityWorker, ModelBinding
-from .clock import SystemClock
-from .contracts import CampaignMode, Role
+from .contracts import CampaignMode
 from .control import Action
-from .evaluation import ToyFixture, default_toy_suite
-from .fake_provider import FAKE_AGY_VERSION
+from .evaluation import ToyFixture
 from .ipc import Endpoint, request
-from .provider_budget import PoolPolicy, ProviderBudget
-from .provider_store import SQLiteBudgetStore
-from .runner import CandidateSource, Execution, RunStatus
-from .store import Store, digest
-from .toy import ToyInstance
-from .workflow import CampaignWorkflow, FixtureCandidateEvaluator, StepOutcome
-
-REGRESSED_SOURCE = b"import json, sys\ncase = json.load(sys.stdin)\nprint(json.dumps([]))\n"
-
-
-def _regressed_fixture(_instance: ToyInstance) -> Execution:
-    return Execution(RunStatus.OK, b"[]\n", exit_code=0)
-
-
-def _demo_script(challenger_text: str) -> dict[str, Any]:
-    return {
-        "version": FAKE_AGY_VERSION,
-        "usage": {
-            "account": "user@example.invalid",
-            "pools": {
-                "shared": {"remaining": 10, "resets_at": "2050-01-01T04:00:00Z"},
-                "hydrogen": {"remaining": 10, "resets_at": "2050-01-01T04:00:00Z"},
-            },
-        },
-        "responses": [
-            # Step 1 (EXPLORE): Neon (plan) -> Carbon (plan) -> Implementer (edits) -> regressed
-            {
-                "summary": (
-                    "ACTION: EXPLORE\n"
-                    "HYPOTHESIS: Test an empty conservative baseline sanity check.\n"
-                    "BRIEF: Ask Carbon to propose a lower-bound sanity check."
-                )
-            },
-            {
-                "summary": (
-                    "APPROACH: empty_selector\n"
-                    "MECHANISM: Output an empty JSON array to verify regression guard.\n"
-                    "EXPECTED_BENEFIT: Confirms evaluator rejects score regressions.\n"
-                    "FAILURE_MODE: Scores zero and preserves incumbent."
-                )
-            },
-            {
-                "summary": "Tried empty selection in solver.py to verify regression guard.",
-                "write_files": {"solver.py": REGRESSED_SOURCE.decode("utf-8")},
-            },
-            # Step 2 (REFINE): Neon (plan) -> Implementer (accept-edits, skips Carbon) -> promoted
-            {
-                "summary": (
-                    "ACTION: REFINE\n"
-                    "HYPOTHESIS: Sort values descending and pick top count_limit indices.\n"
-                    "BRIEF: Implement greedy top-k selection per operator directive."
-                )
-            },
-            {
-                "summary": "Updated solver.py to sort values descending and pick top count_limit.",
-                "write_files": {"solver.py": challenger_text},
-            },
-        ],
-    }
+from .offline_workflow import OfflineWorkflow
+from .store import Store
+from .workflow import StepOutcome
 
 
 def _wait_applied(socket_path: Path, campaign_id: str, receipt: dict[str, Any]) -> dict[str, Any]:
@@ -114,23 +53,14 @@ def run_e2e_demo() -> dict[str, Any]:
     from . import operator as operator_cli
 
     campaign_id = "toy:demo"
-    suite = default_toy_suite()
     baseline = ToyFixture.BASELINE.source
     challenger = ToyFixture.CHALLENGER.source
-    regressed = CandidateSource(REGRESSED_SOURCE)
 
-    with tempfile.TemporaryDirectory(prefix="challenge-lab-demo-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="lab-demo-") as tmp:
         root = Path(tmp)
         state_dir = root / "state"
         socket_path = root / "control.sock"
-        provider_workspace = root / "provider"
-        provider_workspace.mkdir(mode=0o700)
-        settings_path = provider_workspace / "settings.json"
-        settings_path.write_text('{"useG1Credits": false}\n', encoding="utf-8")
-        (provider_workspace / "fake_script.json").write_text(
-            json.dumps(_demo_script(challenger.contents.decode("utf-8"))),
-            encoding="utf-8",
-        )
+        trace_path: Path | None = None
 
         outcomes: list[StepOutcome] = []
         ready = threading.Event()
@@ -138,86 +68,23 @@ def run_e2e_demo() -> dict[str, Any]:
         stop_loop: dict[str, Any] = {}
 
         def serve_controller() -> None:
+            nonlocal trace_path
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
             stop_event = asyncio.Event()
             stop_loop["loop"] = loop
             stop_loop["stop"] = stop_event
             try:
-                clock = SystemClock()
-                with Store(state_dir, clock=clock) as store:
-                    store.create_campaign(
-                        campaign_id,
-                        spec_hash=digest("challenge-lab demo spec v1"),
-                        evaluation_hash=suite.manifest_hash,
-                        deadline=clock.now() + timedelta(hours=1),
-                        families=("coding",),
-                        synthetic=True,
-                    )
-                    worker = AntigravityWorker(
-                        (
-                            sys.executable,
-                            "-m",
-                            "challenge_lab.fake_provider",
-                            "--fixture-dir",
-                            str(provider_workspace),
-                        ),
-                        provider_workspace,
-                        clock,
-                        timeout_seconds=15,
-                    )
-                    worker.preflight(
-                        version=FAKE_AGY_VERSION,
-                        settings=settings_path,
-                        tool_policy_verified=True,
-                    )
-                    # Budget allows 5 calls: step 1 uses 2 shared + 1 hydrogen; step 2 uses 1+1.
-                    budget = ProviderBudget(
-                        {"shared": PoolPolicy(3, 0), "hydrogen": PoolPolicy(2, 0)},
-                        SQLiteBudgetStore(store.db, "demo-primary"),
-                    )
-                    provider = AntigravityProvider(
-                        worker,
-                        budget,
-                        clock,
-                        lambda: CampaignMode(store.campaign(campaign_id)["mode"]),
-                        {
-                            Role.ORCHESTRATOR: ModelBinding("fixture-neon", "shared", "high"),
-                            Role.RESEARCHER: ModelBinding("fixture-carbon", "shared"),
-                            Role.IMPLEMENTER: ModelBinding("fixture-hydrogen", "hydrogen"),
-                        },
-                        lambda _attempt: None,
-                    )
-                    evaluator = FixtureCandidateEvaluator(
-                        suite, extra_fixtures={regressed.source_hash: _regressed_fixture}
-                    )
-                    workflow = CampaignWorkflow(
-                        store,
-                        campaign_id,
-                        provider,
-                        evaluator,
-                        budget=budget,
-                    )
-                    workflow.bootstrap_baseline(baseline)
-                    usage_refreshed = False
-
-                    def on_tick() -> None:
-                        nonlocal usage_refreshed
-                        mode = CampaignMode(store.campaign(campaign_id)["mode"])
-                        if mode is not CampaignMode.AUTONOMOUS:
-                            return
-                        if not usage_refreshed:
-                            provider.refresh_usage()
-                            usage_refreshed = True
-                        if outcomes and outcomes[-1].status in {"stopped", "blocked"}:
-                            return
-                        outcomes.append(workflow.step())
-
-                    endpoint = Endpoint(store, socket_path, on_tick=on_tick)
+                with Store(state_dir) as store:
+                    runtime = OfflineWorkflow(store, campaign_id, on_step=outcomes.append)
+                    trace_path = runtime.trace_path
+                    endpoint = Endpoint(store, socket_path, workflow=runtime)
 
                     async def run_server() -> None:
                         task = asyncio.create_task(endpoint.serve(stop_event))
                         while not socket_path.exists():
+                            if task.done():
+                                await task
                             await asyncio.sleep(0.01)
                         ready.set()
                         await task
@@ -281,9 +148,10 @@ def run_e2e_demo() -> dict[str, Any]:
             exported_manifest = json.loads((export_dir / "manifest.json").read_text("utf-8"))
             exported_hash = sha256(exported_source).hexdigest()
 
+            assert trace_path is not None
             trace_lines = [
                 json.loads(line)
-                for line in (provider_workspace / "trace.jsonl").read_text("utf-8").splitlines()
+                for line in trace_path.read_text("utf-8").splitlines()
                 if line.strip()
             ]
             inference_calls = [item for item in trace_lines if item["command"] == "inference"]

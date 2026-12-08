@@ -4,13 +4,19 @@ import json
 import sys
 import tempfile
 import unittest
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 from challenge_lab.actions import apply_pending
-from challenge_lab.antigravity import AntigravityProvider, AntigravityWorker, ModelBinding
+from challenge_lab.antigravity import (
+    AntigravityProvider,
+    AntigravityWorker,
+    ModelBinding,
+    Status,
+)
 from challenge_lab.contracts import CampaignMode, Role
 from challenge_lab.control import Action, Command
 from challenge_lab.evaluation import ToyFixture, default_toy_suite
@@ -50,11 +56,12 @@ class FixedClock:
 
 def _submit_command(
     store: Store, campaign_id: str, action: Action, payload: dict[str, Any], req_id: str
-) -> None:
+) -> dict[str, Any]:
     revision = store.campaign(campaign_id)["revision"]
     cmd = Command(req_id, campaign_id, revision, action, payload)
     store.submit(cmd, "operator:test", store.clock.now() + timedelta(seconds=30))
     apply_pending(store)
+    return store.receipt(campaign_id, req_id)
 
 
 class PromptTests(unittest.TestCase):
@@ -207,6 +214,8 @@ class CampaignReplayTests(unittest.TestCase):
         *,
         shared_calls: int = 5,
         hydrogen_calls: int = 4,
+        max_calls: int = 20,
+        reserve_calls: int = 0,
     ) -> tuple[Store, CampaignWorkflow, AntigravityProvider, Path]:
         clock = FixedClock()
         suite = default_toy_suite()
@@ -220,6 +229,7 @@ class CampaignReplayTests(unittest.TestCase):
             deadline=clock.now() + timedelta(hours=2),
             families=("coding",),
             synthetic=True,
+            limits={"max_calls": max_calls, "reserve_calls": reserve_calls},
         )
 
         provider_ws = root / "provider"
@@ -427,6 +437,197 @@ class CampaignReplayTests(unittest.TestCase):
                 ],
             )
             self.assertTrue(all(not row["api_credentials"] for row in trace))
+
+    def test_campaign_cap_and_reserve_gate_every_role(self) -> None:
+        script = {
+            "responses": [
+                {"summary": "ACTION: EXPLORE\nBRIEF: Test a new solver."},
+                {"summary": "APPROACH: topk"},
+                {"write_files": {"solver.py": ToyFixture.CHALLENGER.source.contents.decode()}},
+            ]
+        }
+        for max_calls, reserve, expected_models in (
+            (0, 0, []),
+            (1, 0, ["fixture-neon"]),
+            (3, 1, ["fixture-neon", "fixture-carbon"]),
+        ):
+            with (
+                self.subTest(max_calls=max_calls, reserve=reserve),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                store, workflow, provider, provider_ws = self._build_harness(
+                    Path(tmp), script, max_calls=max_calls, reserve_calls=reserve
+                )
+                campaign = workflow.campaign_id
+                baseline = ToyFixture.BASELINE.source
+                workflow.bootstrap_baseline(baseline)
+                _submit_command(store, campaign, Action.SET_MODE, {"mode": "autonomous"}, "resume")
+                provider.refresh_usage()
+
+                outcome = workflow.step()
+
+                self.assertEqual(outcome.status, "stopped")
+                self.assertEqual(outcome.reason, "call_budget_exhausted")
+                self.assertEqual(outcome.calls_made, len(expected_models))
+                self.assertEqual(outcome.incumbent_hash, baseline.source_hash)
+                self.assertEqual(store.campaign(campaign)["incumbent"], baseline.source_hash)
+                trace = (provider_ws / "trace.jsonl").read_text().splitlines()
+                calls = [json.loads(line) for line in trace if '"inference"' in line]
+                self.assertEqual([call["model"] for call in calls], expected_models)
+                self.assertEqual(workflow.step().calls_made, 0)
+
+    def test_ambiguous_dispatch_remains_charged_without_exit_code(self) -> None:
+        script = {"responses": [{"summary": "ACTION: EXPLORE"}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            store, workflow, provider, _ = self._build_harness(Path(tmp), script, max_calls=1)
+            campaign = workflow.campaign_id
+            workflow.bootstrap_baseline(ToyFixture.BASELINE.source)
+            _submit_command(store, campaign, Action.SET_MODE, {"mode": "autonomous"}, "resume")
+            provider.refresh_usage()
+            run = provider.run_attempt
+
+            def uncertain(*args, **kwargs):
+                return replace(
+                    run(*args, **kwargs),
+                    exit_code=None,
+                    status=Status.TIMEOUT,
+                    reconciliation_required=True,
+                )
+
+            with patch.object(provider, "run_attempt", side_effect=uncertain):
+                outcome = workflow.step()
+
+            self.assertEqual(outcome.calls_made, 1)
+            attempt = store.row("SELECT usage_status FROM attempts")
+            self.assertEqual(attempt["usage_status"], "provider")
+            self.assertEqual(workflow.step().reason, "reconciliation_required")
+
+    def test_supervised_new_family_requires_matching_approval_and_consumes_it_once(self) -> None:
+        script = {
+            "responses": [
+                {"summary": "ACTION: REFINE\nBRIEF: Improve the solver."},
+                {"write_files": {"solver.py": ToyFixture.CHALLENGER.source.contents.decode()}},
+            ]
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            store, workflow, provider, provider_ws = self._build_harness(Path(tmp), script)
+            campaign = workflow.campaign_id
+            workflow.bootstrap_baseline(ToyFixture.BASELINE.source)
+            _submit_command(store, campaign, Action.SET_MODE, {"mode": "supervised"}, "resume")
+            provider.refresh_usage()
+
+            def proposal():
+                row = store.row("SELECT id, hash FROM approvals WHERE state = 'pending'")
+                return {"proposal_id": row["id"], "proposal_hash": row["hash"]}
+
+            blocked = workflow.step()
+            self.assertEqual(blocked.reason, "approval_required")
+            stale = proposal()
+            wrong = _submit_command(
+                store, campaign, Action.APPROVE, {**stale, "proposal_hash": "0" * 64}, "mismatch"
+            )
+            self.assertEqual(wrong["reason"], "proposal_conflict")
+            self.assertEqual(workflow.step().reason, "approval_required")
+            _submit_command(store, campaign, Action.REJECT, stale, "reject")
+            self.assertEqual(workflow.step().reason, "proposal_rejected")
+            self.assertNotIn('"inference"', (provider_ws / "trace.jsonl").read_text())
+
+            _submit_command(store, campaign, Action.UPDATE_LIMITS, {"max_calls": 5}, "change-scope")
+            self.assertEqual(workflow.step().reason, "approval_required")
+            approved = proposal()
+            self.assertNotEqual(approved["proposal_hash"], stale["proposal_hash"])
+            _submit_command(store, campaign, Action.APPROVE, approved, "allow")
+            result = workflow.step()
+            self.assertEqual(result.status, "promoted")
+            self.assertEqual(result.calls_made, 2)
+            self.assertEqual(
+                store.row("SELECT state FROM approvals WHERE id = ?", approved["proposal_id"])[
+                    "state"
+                ],
+                "consumed",
+            )
+            replay = _submit_command(store, campaign, Action.APPROVE, approved, "replay")
+            self.assertEqual(replay["reason"], "proposal_closed")
+            self.assertEqual(
+                store.row(
+                    "SELECT count(*) AS total FROM events WHERE action = 'approval_consumed'"
+                )["total"],
+                1,
+            )
+
+    def test_returning_to_prior_scope_replaces_retired_and_consumed_approvals(self) -> None:
+        script = {"responses": [{"kind": "error", "code": "TOOL_DENIED"}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            store, workflow, provider, _ = self._build_harness(Path(tmp), script, max_calls=5)
+            campaign = workflow.campaign_id
+            workflow.bootstrap_baseline(ToyFixture.BASELINE.source)
+            _submit_command(store, campaign, Action.SET_MODE, {"mode": "supervised"}, "resume")
+            provider.refresh_usage()
+
+            def pending_proposal():
+                self.assertEqual(workflow.step().reason, "approval_required")
+                rows = store.db.execute("SELECT id, hash FROM approvals WHERE state = 'pending'")
+                (pending,) = rows.fetchall()
+                return {"proposal_id": pending["id"], "proposal_hash": pending["hash"]}
+
+            original = pending_proposal()
+            _submit_command(store, campaign, Action.UPDATE_LIMITS, {"max_calls": 4}, "scope-4")
+            intervening = pending_proposal()
+            _submit_command(store, campaign, Action.UPDATE_LIMITS, {"max_calls": 5}, "scope-5")
+            restored = pending_proposal()
+            self.assertNotEqual(restored["proposal_id"], original["proposal_id"])
+            self.assertNotEqual(restored["proposal_hash"], original["proposal_hash"])
+            self.assertEqual(
+                _submit_command(store, campaign, Action.APPROVE, original, "stale")["reason"],
+                "proposal_closed",
+            )
+            self.assertEqual(
+                _submit_command(store, campaign, Action.APPROVE, intervening, "intervening")[
+                    "reason"
+                ],
+                "proposal_closed",
+            )
+
+            _submit_command(store, campaign, Action.APPROVE, restored, "approve")
+            self.assertEqual(workflow.step().reason, "tool_denied")
+            replacement = pending_proposal()
+            self.assertNotEqual(replacement["proposal_id"], restored["proposal_id"])
+            _submit_command(store, campaign, Action.REJECT, replacement, "reject")
+            self.assertEqual(workflow.step().reason, "proposal_rejected")
+
+    def test_wall_budget_gates_provider_roles_and_evaluation(self) -> None:
+        script = {
+            "responses": [
+                {"summary": "ACTION: REFINE\nBRIEF: Improve the solver."},
+                {"write_files": {"solver.py": ToyFixture.CHALLENGER.source.contents.decode()}},
+            ]
+        }
+        for wall_cap, expected_calls in [(0, 0), (59, 0), (60, 1), (120, 2), (180, 2)]:
+            with self.subTest(wall_cap=wall_cap), tempfile.TemporaryDirectory() as tmp:
+                store, workflow, provider, _ = self._build_harness(Path(tmp), script)
+                campaign = workflow.campaign_id
+                workflow.bootstrap_baseline(ToyFixture.BASELINE.source)
+                _submit_command(
+                    store, campaign, Action.UPDATE_LIMITS, {"max_wall_seconds": wall_cap}, "cap"
+                )
+                _submit_command(store, campaign, Action.SET_MODE, {"mode": "autonomous"}, "resume")
+                provider.refresh_usage()
+
+                with patch.object(
+                    workflow.evaluator, "evaluate_pair", wraps=workflow.evaluator.evaluate_pair
+                ) as evaluate:
+                    outcome = workflow.step()
+                self.assertEqual(outcome.calls_made, expected_calls)
+                usage = store.campaign_usage(campaign)
+                self.assertLessEqual(usage["reserved_wall_seconds"], wall_cap)
+                if wall_cap == 180:
+                    self.assertEqual(outcome.status, "promoted")
+                    evaluate.assert_called_once()
+                    self.assertEqual(usage["reserved_wall_seconds"], 180)
+                else:
+                    self.assertEqual(outcome.reason, "time_budget_exhausted")
+                    evaluate.assert_not_called()
+                    self.assertEqual(usage["trials"], 0)
 
     def test_provider_throttle_records_cooldown_and_stops_cleanly(self) -> None:
         script = {
