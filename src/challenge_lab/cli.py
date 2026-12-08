@@ -6,6 +6,7 @@ from datetime import timedelta
 from hashlib import sha256
 from pathlib import Path
 
+from . import operator
 from .clock import SystemClock
 from .config import Settings
 from .contracts import JobPacket, Role
@@ -55,6 +56,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     toy.add_argument("--size", type=int, default=8)
     toy.add_argument("--count-limit", type=int, default=3)
 
+    operator.register(commands)
+
     args = parser.parse_args(argv)
     try:
         if args.command == "validate-config":
@@ -62,8 +65,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(
                 f"Configuration is valid (schema {settings.version}, provider {settings.provider})."
             )
-        else:
+        elif args.command == "toy":
             print(json.dumps(_toy(args), sort_keys=True))
+        else:
+            result = operator.run(args)
+            if result is not None:
+                print(json.dumps(result, sort_keys=True))
+                if result.get("state") in {"rejected", "failed"}:
+                    return 2
     except (OSError, ValueError) as error:
         print(f"challenge-lab: {error}", file=sys.stderr)
         return 2
