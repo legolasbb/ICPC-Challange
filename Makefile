@@ -1,6 +1,6 @@
 UV ?= uv
 
-.PHONY: setup test check verify demo icpc-demo build-cpp-runner test-runner
+.PHONY: setup test check verify demo icpc-demo icpc-audit build-cpp-runner test-runner
 
 setup:
 	$(UV) sync --locked
@@ -20,6 +20,9 @@ demo:
 
 icpc-demo:
 	$(UV) run --locked python -m challenge_lab.icpc_live --demo
+
+icpc-audit:
+	$(UV) run --locked challenge-lab audit --suite stress --check-warnings --verify-scorer
 
 CPP_RUNNER_IMAGE ?= challenge-lab-cpp-runner:v1
 RUNNER_IMAGE ?= challenge-lab-runner:test

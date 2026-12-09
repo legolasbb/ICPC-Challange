@@ -83,3 +83,53 @@ uv run --locked challenge-lab export \
 
 *(You can also click **Download Best Solution** directly in the dashboard at `http://127.0.0.1:8787`, submit on Codeforces, and enter the official score + first failed test in the **Codeforces Submission & Feedback** card to steer the next agent turn automatically.)*
 
+## 5. LLM-Independent Compute: Parameter Fine-Tuning & Stress Auditing
+
+When you hit your weekly LLM token limit (or want to use spare server CPUs between LLM turns), you can run **100% LLM-free** multi-core parameter tuning and randomized stress audits directly on exported `.cpp` files or on your live campaign `Store`.
+
+### Discover & Fine-Tune Parameters
+
+Annotate constants in `solution.cpp` with `// @tune(low, high)` (supports `int`, `log`, or `[v1, v2, v3]` choices), or let `tune-discover` auto-detect safe numeric constants:
+
+```sh
+# 1. Inspect tunable parameters in your campaign incumbent (or pass --source solution.cpp):
+uv run --locked challenge-lab tune-discover \
+  --state-dir "$LAB_ROOT/state" \
+  --campaign icpc-routing \
+  --out params.json
+
+# 2. Run multi-core hybrid tuning with holdout generalization check & auto-promotion:
+uv run --locked challenge-lab tune \
+  --state-dir "$LAB_ROOT/state" \
+  --campaign icpc-routing \
+  --spec params.json \
+  --suite dev \
+  --holdout-random 20 --holdout-seed 9999 \
+  --strategy hybrid \
+  --max-evals 80 \
+  --workers 4 \
+  --runner-image "$CPP_RUNNER_IMAGE" \
+  --output "$HOME/exports/tuned_solution.cpp" \
+  --report "$HOME/exports/tune_report.json" \
+  --promote
+```
+
+### Stress-Test All Implementations & Diagnose Weakest Areas
+
+Run edge cases, adversarial stress families (`ultra_tight_budget`, `narrow_intervals`, `dense_dag`, `high_risk_traps`, `extreme_scale`), and fresh randomized instances across all stored candidates (or multiple `.cpp` files) to find bottlenecks and portfolio gaps:
+
+```sh
+# Audit all stored candidates in your campaign on the stress suite + 30 fresh random cases:
+uv run --locked challenge-lab audit \
+  --state-dir "$LAB_ROOT/state" \
+  --campaign icpc-routing \
+  --suite stress \
+  --extra-random 30 --seed 2026 \
+  --workers 4 \
+  --check-warnings \
+  --verify-scorer \
+  --check-determinism 5 \
+  --json-out "$HOME/exports/audit_report.json"
+```
+
+
