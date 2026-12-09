@@ -7,7 +7,9 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -23,7 +25,7 @@ from .evaluation import (
     PairedEvaluation,
     Stage,
 )
-from .icpc_routing import POINTS_SCALE, RoutingSuite, score_routing_output
+from .icpc_routing import POINTS_SCALE, RoutingCase, RoutingSuite, score_routing_output
 from .runner import CandidateSource, Execution, IsolationUnavailable, RunStatus, _collect
 
 MAX_CPP_BINARY_BYTES = 16 * 1024 * 1024
@@ -366,22 +368,29 @@ class RoutingEvaluator:
         time_limit_seconds: float = DEFAULT_TIME_LIMIT_SECONDS,
         memory_mib: int = DEFAULT_MEMORY_MIB,
         max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
+        max_workers: int = 1,
     ) -> None:
+        if max_workers < 1:
+            raise ValueError("max_workers must be >= 1")
         self.suite = suite
         self.cpp_runner = cpp_runner
         self.time_limit_seconds = time_limit_seconds
         self.memory_mib = memory_mib
         self.max_output_bytes = max_output_bytes
+        self.max_workers = max_workers
         self._build_cache: dict[str, BuiltCppBinary] = {}
+        self._cache_lock = threading.Lock()
         self.last_report: str = ""
 
     def _compile_cached(self, source: CandidateSource) -> CppBuildResult:
-        cached = self._build_cache.get(source.source_hash)
+        with self._cache_lock:
+            cached = self._build_cache.get(source.source_hash)
         if cached is not None:
             return CppBuildResult(Execution(RunStatus.OK, exit_code=0), cached)
         built_res = self.cpp_runner.compile(source)
         if built_res.built is not None:
-            self._build_cache[source.source_hash] = built_res.built
+            with self._cache_lock:
+                self._build_cache[source.source_hash] = built_res.built
         return built_res
 
     def _failed_eval(
@@ -417,52 +426,66 @@ class RoutingEvaluator:
             raise ValueError(f"baseline C++ compilation failed: {err}")
         return self._evaluate_built(built_res.built)
 
+    def _run_one_case(self, built: BuiltCppBinary, case: RoutingCase) -> tuple[CaseResult, bool]:
+        execution = self.cpp_runner.run(
+            built,
+            case.raw_input,
+            timeout_seconds=self.time_limit_seconds,
+            memory_mib=self.memory_mib,
+            max_output_bytes=self.max_output_bytes,
+        )
+        valid = False
+        if execution.status is RunStatus.OK:
+            scored = score_routing_output(case.instance, execution.stdout)
+            if scored.valid:
+                valid = True
+                status = CaseStatus.OK
+                micro = scored.micro_points
+                diag = f"pts={scored.points:.4f} cost={scored.cost}/{scored.budget}"
+            else:
+                status = CaseStatus.INVALID
+                micro = 0
+                diag = scored.reason or "invalid output"
+        else:
+            status = CaseStatus(execution.status.value)
+            micro = 0
+            diag = execution.status.value
+        return (
+            CaseResult(
+                case_id=case.case_id,
+                stage=Stage.DEVELOPMENT,
+                repetition=0,
+                status=status,
+                toy_score=micro,
+                stdout_hash=sha256(execution.stdout).hexdigest(),
+                stderr_hash=sha256(execution.stderr).hexdigest(),
+                wall_seconds=execution.wall_seconds,
+                exit_code=execution.exit_code,
+                diagnostic=diag,
+            ),
+            valid,
+        )
+
     def _evaluate_built(self, built: BuiltCppBinary) -> EvaluationResult:
+        if self.max_workers > 1 and len(self.suite.cases) > 1:
+            workers = min(self.max_workers, len(self.suite.cases))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                outcomes = list(pool.map(lambda c: self._run_one_case(built, c), self.suite.cases))
+        else:
+            outcomes = [self._run_one_case(built, case) for case in self.suite.cases]
+
         results: list[CaseResult] = []
         valid_count = 0
         total_points = 0.0
         worst_case = ("", float("inf"), "")
-        for case in self.suite.cases:
-            execution = self.cpp_runner.run(
-                built,
-                case.raw_input,
-                timeout_seconds=self.time_limit_seconds,
-                memory_mib=self.memory_mib,
-                max_output_bytes=self.max_output_bytes,
-            )
-            if execution.status is RunStatus.OK:
-                scored = score_routing_output(case.instance, execution.stdout)
-                if scored.valid:
-                    valid_count += 1
-                    total_points += scored.points
-                    status = CaseStatus.OK
-                    micro = scored.micro_points
-                    diag = f"pts={scored.points:.4f} cost={scored.cost}/{scored.budget}"
-                else:
-                    status = CaseStatus.INVALID
-                    micro = 0
-                    diag = scored.reason or "invalid output"
-            else:
-                status = CaseStatus(execution.status.value)
-                micro = 0
-                diag = execution.status.value
-            pts = micro / POINTS_SCALE
+        for case_result, is_valid in outcomes:
+            results.append(case_result)
+            if is_valid:
+                valid_count += 1
+            pts = (case_result.toy_score or 0) / POINTS_SCALE
+            total_points += pts
             if pts < worst_case[1]:
-                worst_case = (case.case_id, pts, diag)
-            results.append(
-                CaseResult(
-                    case_id=case.case_id,
-                    stage=Stage.DEVELOPMENT,
-                    repetition=0,
-                    status=status,
-                    toy_score=micro,
-                    stdout_hash=sha256(execution.stdout).hexdigest(),
-                    stderr_hash=sha256(execution.stderr).hexdigest(),
-                    wall_seconds=execution.wall_seconds,
-                    exit_code=execution.exit_code,
-                    diagnostic=diag,
-                )
-            )
+                worst_case = (case_result.case_id, pts, case_result.diagnostic or "")
         self.last_report = (
             f"valid={valid_count}/{len(self.suite.cases)} "
             f"total_points={total_points:.4f} "

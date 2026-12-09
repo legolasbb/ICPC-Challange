@@ -6,7 +6,7 @@ from datetime import timedelta
 from hashlib import sha256
 from pathlib import Path
 
-from . import demo, operator
+from . import demo, offline_cli, operator
 from .clock import SystemClock
 from .config import Settings
 from .contracts import JobPacket, Role
@@ -62,6 +62,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     operator.register(commands)
+    offline_cli.register(commands)
 
     args = parser.parse_args(argv)
     try:
@@ -74,6 +75,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(_toy(args), sort_keys=True))
         elif args.command == "demo":
             print(json.dumps(demo.run_e2e_demo(), indent=2, sort_keys=True))
+        elif args.command in offline_cli.OFFLINE_COMMANDS:
+            result = offline_cli.run(args)
+            if isinstance(result, str):
+                print(result, end="")
+            else:
+                print(json.dumps(result, indent=2, sort_keys=True))
         else:
             result = operator.run(args)
             if result is not None:
